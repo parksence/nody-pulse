@@ -22,8 +22,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTONULL,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, UpdateWindow, ValidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -641,6 +641,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let _ = InvalidateRect(hwnd, None, false);
         }
         WM_LBUTTONDBLCLK | WM_LBUTTONDOWN => {
+            // 클릭 영역은 마지막으로 그린 화면의 것이다. 밀린 그리기를 먼저 끝내야 스크롤 전 줄을 고르지 않는다.
+            let _ = UpdateWindow(hwnd);
             let hit = with_app(|st| {
                 let (x, y) = mouse_pos(lparam, st.scale);
                 (y, st.renderer.hit_test(x, y).unwrap_or(HitAction::DragHeader))
