@@ -1,6 +1,7 @@
 // 앱의 Store와 화면을 모의 서버(scripts/mocks.py)에 붙여 확인하고 화면을 PNG로 남긴다.
 // 실행: macos/test-macos.sh [출력 폴더]
 import AppKit
+import Combine
 import SwiftUI
 
 let appVersion = "0.4.0"
@@ -82,6 +83,12 @@ func httpStatus(_ url: String, token: String) async -> Int {
     }
 }
 
+/// 모의 Ollama가 경로마다 받은 조회 수
+func mockGets() async -> [String: Int] {
+    guard let (data, _) = try? await URLSession.shared.data(from: URL(string: "http://127.0.0.1:21434/_gets")!) else { return [:] }
+    return (try? JSONDecoder().decode([String: Int].self, from: data)) ?? [:]
+}
+
 /// 깨진 파일은 거절하고, 온전한 파일이면 앱 번들을 바꾼다.
 @MainActor func testUpdater() async {
     let sums = String(repeating: "a", count: 64) + "  NodyPulse-macOS.zip\n"
@@ -148,6 +155,27 @@ func httpStatus(_ url: String, token: String) async -> Int {
     await shot(store, "1-menu-dark", dark: true)
     store.sheet = .none
 
+    // 숨긴 동안에는 화면을 다시 그리지 않고, 다시 보이면 그사이 기록이 그래프에 이어진다.
+    await store.refreshLlm(force: true)
+    var redraws = 0
+    let watch = store.objectWillChange.sink { redraws += 1 }
+    let samples = store.local.history.count
+    store.isVisible = false
+    try? await Task.sleep(for: .seconds(4))
+    check(redraws == 0, "숨긴 동안 다시 그리지 않음(REG-009)")
+    store.isVisible = true
+    check(redraws == 1 && store.local.history.count > samples, "다시 보이면 기록 이어짐")
+    watch.cancel()
+
+    let asked0 = await mockGets()
+    for _ in 0..<3 { await store.refreshLlm(force: false) }
+    let asked1 = await mockGets()
+    check(asked1["/api/ps", default: 0] >= asked0["/api/ps", default: 0] + 3, "실행 중 모델은 매번 조회")
+    check(asked1["/api/tags"] == asked0["/api/tags"], "설치 목록은 1분 동안 다시 묻지 않음")
+    await store.refreshLlm(force: true)
+    let asked2 = await mockGets()
+    check(asked2["/api/tags", default: 0] > asked1["/api/tags", default: 0], "force면 설치 목록을 새로 받음")
+
     store.pick(model("slow:8b"))
     check(store.node.llm.state == .loading, "로드 중 표시")
     let before = store.local.history.count
@@ -193,6 +221,7 @@ func httpStatus(_ url: String, token: String) async -> Int {
         await shot(SettingsView(store: store, page: page), "settings-\(name)-dark", dark: true)
     }
     await shot(SettingsView(store: store, showAddresses: true), "settings-addresses")
+    await shot(SettingsView(store: store, page: .devices, copyStatus: (true, store.copyConnectionCode().message)), "settings-devices-copied")
     await shot(store, "3-remote-dark", dark: true)
 
     store.sheet = .devices
@@ -219,6 +248,13 @@ func httpStatus(_ url: String, token: String) async -> Int {
         store.syncLanguage()
         await shot(store, file)
     }
+
+    // 장비를 모두 지우면 원격 조회가 멈춰 쉬는 동안 깨어나지 않는다.
+    check(store.remoteTask != nil, "장비가 있으면 원격 조회")
+    domain[Key.devices] = [String]()
+    UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+    store.reloadSettings(force: true)
+    check(store.remotes.isEmpty && store.remoteTask == nil, "장비가 없으면 원격 조회 중지(REG-009)")
     await testUpdater()
     print("PASS")
     exit(0)

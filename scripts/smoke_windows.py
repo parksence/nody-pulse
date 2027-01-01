@@ -29,6 +29,7 @@ user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, c
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
 user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -36,10 +37,12 @@ user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 WM_SETTEXT, WM_COMMAND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_EXITSIZEMOVE = 0x0C, 0x111, 0x201, 0x20A, 0x232
 TOGGLE_VIS, AUTOSTART, SETTINGS, CHECK_UPDATE, QUIT = 2001, 2008, 2009, 2011, 2099
 IDYES, IDNO = 6, 7
-W, H, TABS, BANNER = 360, 226, 44, 52
-MINI = (288, 128)
-SHEET = 44 + 8 + 50 + 10  # 머리말, 여백, 목록 제목, 아래 여백
-FOOT = 42  # 내리기 버튼 줄
+HEADER = 46
+W, H, TABS, BANNER = 368, 240, 46, 54
+MINI = (296, 146)
+SHEET = HEADER + 10 + 52 + 6 + 6  # 머리말, 여백, 목록 제목, 목록 위아래 여백
+ROW = 42
+FOOT = 48  # 내리기 버튼 줄
 
 bin_dir, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
@@ -111,21 +114,21 @@ def shot(name, h=None):
 
 def open_menu(pause=0.25):
     """맨 아래 모델 줄을 누른다."""
-    click(100, size()[1] - 34, pause)
+    click(100, size()[1] - 37, pause)
 
 
 def sheet_height(rows=5, foot=True):
-    return SHEET + 40 * rows + (FOOT if foot else 0)
+    return SHEET + ROW * rows + (FOOT if foot else 0)
 
 
 def row(i, rows=5, foot=True, base=H):
     """목록은 창 아래쪽에 붙고, 창은 목록 높이만큼 늘어난다."""
-    return 100, max(sheet_height(rows, foot), base) - 10 - (FOOT if foot else 0) - 40 * rows + 40 * i + 19
+    return 100, max(sheet_height(rows, foot), base) - 6 - (FOOT if foot else 0) - ROW * rows + ROW * i + ROW // 2
 
 
 def header_button(i):
     """오른쪽부터 숨기기, 항상 위, 간단히 보기, 설정."""
-    click(size()[0] - 25 - 32 * i, 22)
+    click(size()[0] - 24 - 32 * i, HEADER // 2)
 
 
 def edit_config(**values):
@@ -197,7 +200,7 @@ wait("목록을 닫으면 원래 크기", lambda: size() == (W, H))
 time.sleep(1)
 
 # --- 메모리 정리: 메모리 칸 오른쪽 위 버튼 ---
-click(213, 62)
+click(213, HEADER + 19)
 time.sleep(2.5)
 shot("3-memory-cleaned")
 
@@ -285,6 +288,12 @@ def saved(key):
     return tomllib.loads(config.read_text("utf-8")).get(key)
 
 
+def title(h):
+    buf = ctypes.create_unicode_buffer(128)
+    user32.GetWindowTextW(h, buf, 128)
+    return buf.value
+
+
 def press(cid):
     """버튼이 나타나기를 기다렸다가 실제 클릭과 같은 신호(BM_CLICK)를 보낸다."""
     wait(f"설정 버튼 {cid}", lambda: user32.GetDlgItem(dlg, cid))
@@ -350,6 +359,12 @@ wait("장비 등록", lambda: saved("devices") == [code_test_pc])
 press(SHARE)
 wait("공유를 켜면 복사 버튼이 나옴", lambda: user32.GetDlgItem(dlg, COPY))
 shot("8-settings-devices", dlg)
+# 설정 창은 주기적으로 깨어나지 않으므로, 밖에서 바꾼 설정이 신호만으로 반영되는지 본다.
+edit_config(language='"de"', theme='"dark"')
+wait("열린 설정 창에 언어 변경 반영", lambda: "Einstellungen" in title(dlg))
+shot("8-settings-devices-de-dark", dlg)
+edit_config(language='"ko"', theme='"auto"')
+wait("언어 복귀", lambda: "설정" in title(dlg))
 press(SHARE)
 press(REMOVE)
 wait("장비 삭제", lambda: saved("devices") == [])
@@ -358,9 +373,10 @@ type_in(CODE, code_test_pc)
 press(ADD)
 command(2, dlg)
 wait("설정 창 닫기", lambda: not user32.FindWindowW("NodyPulseSettings", None))
+print(f"설정 창을 닫은 뒤 메모리: {memory_text()}", flush=True)
 assert saved("ui_scale") == 0 and saved("auto_swap_unload") is True
 wait("원격 탭 표시", lambda: size() == (W, H + TABS))
-click(265, 62)
+click(265, HEADER + 18)
 time.sleep(3)
 shot("9-remote-agent")
 open_menu()
@@ -370,12 +386,12 @@ wait("원격 장비의 모델 로드", lambda: agent_ollama.calls == [["load", "
 # --- 장비 4대(목록 시트 전환), GPU 두 개, VRAM 부족 확인 ---
 edit_config(devices=f'["{code_test_pc}", "{code_gpu}", "{code_offline}"]')
 time.sleep(4)
-click(180, 44 + 18)  # 4대 이상이면 탭 대신 장비 선택 막대가 뜬다.
+click(180, HEADER + 18)  # 4대 이상이면 탭 대신 장비 선택 막대가 뜬다.
 shot("10-device-sheet")
 click(*row(2, rows=4, foot=False))  # 0: 이 PC, 1: Test PC, 2: GPU Server, 3: Offline Mac
 time.sleep(8)
 shot("11-multi-gpu")
-click(300, 44 + TABS + 50)
+click(300, HEADER + TABS + 50)
 shot("12-second-gpu")
 WARN = "VRAM이 부족할 수 있습니다"
 for answer, expected in ((IDNO, []), (IDYES, [["/llm/load", "qwen3:32b"]])):
@@ -432,7 +448,7 @@ time.sleep(3)
 shot("15-dark")
 open_menu()
 shot("16-dark-menu")
-click(100, 48)  # 시트 바깥
+click(100, HEADER + 5)  # 시트 바깥
 edit_config(theme='"light"')
 
 # --- 업데이트: 깨진 파일은 거절하고, 온전한 파일은 받아서 다시 시작하면 바뀐다 ---
@@ -448,7 +464,7 @@ wait("업데이트 안내", lambda: size() == (W, H + BANNER))
 assert pending.read_bytes() == new_exe
 shot("17-update-ready")
 first = proc
-click(W - 50, 44 + 22)
+click(W - 50, HEADER + 22)
 first.wait(10)
 assert first.returncode == 0, f"비정상 종료 코드 {first.returncode:#x}"
 proc = None

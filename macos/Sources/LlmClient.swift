@@ -12,6 +12,21 @@ actor LlmClient {
         var loaded: [LoadedModel] = []
     }
 
+    /// Ollama에 설치된 모델 목록. 거의 바뀌지 않아 1분 동안 다시 묻지 않는다.
+    private struct TagCache {
+        let base: String
+        let at: Date
+        let installed: [InstalledModel]
+        /// 새로 받아 온 목록에도 없던 실행 중 모델. 이것 때문에 매번 다시 묻지 않는다.
+        let unlisted: [String]
+
+        func isFresh(_ base: String, running: [String]) -> Bool {
+            self.base == base && Date().timeIntervalSince(at) < 60
+                && running.allSatisfy { name in unlisted.contains(name) || installed.contains { $0.name == name } }
+        }
+    }
+
+    private var tags: TagCache?
     private let quick: URLSession
     private let slow: URLSession
     private var offline: [Provider: (since: Date, failures: Int)] = [:]
@@ -39,7 +54,7 @@ actor LlmClient {
         for p in Provider.allCases where !Config.base(p).isEmpty {
             if let off = offline[p], !force,
                Date().timeIntervalSince(off.since) < min(20, 1.5 * pow(2, Double(min(off.failures, 4)))) { continue }
-            if let status = await read(p) {
+            if let status = await read(p, force: force) {
                 offline[p] = nil
                 online.append((p, status))
             } else {
@@ -57,7 +72,7 @@ actor LlmClient {
         )
     }
 
-    private func read(_ p: Provider) async -> Status? {
+    private func read(_ p: Provider, force: Bool) async -> Status? {
         let base = Config.base(p)
         switch p {
         case .ollama:
@@ -70,11 +85,20 @@ actor LlmClient {
                 let models: [Model]
             }
             guard let ps: Ps = await get("\(base)/api/ps") else { return nil }
-            let tags: Tags? = await get("\(base)/api/tags")
+            let running = ps.models.map(\.name)
+            if force || tags?.isFresh(base, running: running) != true {
+                // 받지 못했으면 다음 조회에서 다시 묻는다.
+                let fresh: Tags? = await get("\(base)/api/tags")
+                tags = fresh.map { list in
+                    let installed = list.models
+                        .map { InstalledModel(name: $0.name, sizeBytes: $0.size ?? 0, provider: p) }
+                        .sorted { $0.name < $1.name }
+                    return TagCache(base: base, at: Date(), installed: installed,
+                                    unlisted: running.filter { name in !installed.contains { $0.name == name } })
+                }
+            }
             return Status(
-                installed: (tags?.models ?? [])
-                    .map { InstalledModel(name: $0.name, sizeBytes: $0.size ?? 0, provider: p) }
-                    .sorted { $0.name < $1.name },
+                installed: tags?.installed ?? [],
                 loaded: ps.models.map {
                     LoadedModel(name: $0.name, instanceId: $0.name, provider: p,
                                 vramMb: ($0.sizeVram ?? $0.size ?? 0) / 1_048_576, ttlLabel: Self.expiry($0.expiresAt))

@@ -65,17 +65,6 @@ impl Lang {
         }
     }
 
-    /// Windows 설정 창(Win32 표준 컨트롤)에서 각 문자권이 또렷하게 보이는 글꼴.
-    pub const fn win_dialog_font(self) -> &'static str {
-        match self {
-            Self::Ko => "Malgun Gothic",
-            Self::Ja => "Yu Gothic UI",
-            Self::ZhCn => "Microsoft YaHei UI",
-            Self::ZhTw => "Microsoft JhengHei UI",
-            Self::En | Self::Es | Self::De | Self::Fr => "Segoe UI",
-        }
-    }
-
     pub fn from_locale(tag: &str) -> Self {
         let lower = tag.trim().replace('_', "-").to_ascii_lowercase();
         if lower.starts_with("ko") {
@@ -339,112 +328,128 @@ impl Lang {
     }
 }
 
-pub struct Text {
-    pub this_pc: &'static str,
-    pub status_loaded: &'static str,
-    pub status_loading: &'static str,
-    pub status_idle: &'static str,
-    pub status_offline: &'static str,
-    pub no_loaded_model: &'static str,
-    pub no_llm_running: &'static str,
-    pub device_offline: &'static str,
-    pub start_ollama: &'static str,
-    pub toggle_ollama: &'static str,
-    pub change_model: &'static str,
-    pub select_model: &'static str,
-    pub unload: &'static str,
-    pub unloading_model: &'static str,
-    pub memory: &'static str,
-    pub not_detected: &'static str,
-    pub no_switchable_models: &'static str,
-    pub no_installed_models: &'static str,
-    pub select_device: &'static str,
-    pub disconnected: &'static str,
-    pub restart: &'static str,
-    pub download: &'static str,
-    pub hide: &'static str,
-    pub unpin: &'static str,
-    pub pin: &'static str,
-    pub expand: &'static str,
-    pub compact: &'static str,
-    pub settings: &'static str,
-    pub settings_ellipsis: &'static str,
-    pub hide_widget: &'static str,
-    pub show_widget: &'static str,
-    pub click_through: &'static str,
-    pub unload_model: &'static str,
-    pub autostart_win: &'static str,
-    pub copy_pc_code: &'static str,
-    pub open_config: &'static str,
-    pub check_updates: &'static str,
-    pub quit: &'static str,
-    pub settings_title: &'static str,
-    pub sec_alerts: &'static str,
-    pub sec_devices: &'static str,
-    pub lm_token: &'static str,
-    pub theme_label: &'static str,
-    pub language_label: &'static str,
-    pub lang_auto: &'static str,
-    pub theme_light: &'static str,
-    pub theme_dark: &'static str,
-    pub chk_swap: &'static str,
-    pub chk_updates: &'static str,
-    pub copy_code_btn: &'static str,
-    pub code_placeholder: &'static str,
-    pub add: &'static str,
-    pub remove: &'static str,
-    pub save_failed_title: &'static str,
-    pub err_bad_url: &'static str,
-    pub err_bad_code: &'static str,
-    pub code_title: &'static str,
-    pub code_copied_title: &'static str,
-    pub share_not_running: &'static str,
-    pub no_network_addr: &'static str,
-    pub copy_failed: &'static str,
-    pub copied_tailscale: &'static str,
-    pub copied_lan: &'static str,
-    pub vram_warn_title: &'static str,
-    pub busy_notice: &'static str,
-    pub ollama_missing: &'static str,
-    pub config_err_default: &'static str,
-    pub config_err_keep: &'static str,
-    pub update_done_title: &'static str,
-    pub update_apply_err: &'static str,
-    pub hotkey_title: &'static str,
-    pub hotkey_taken: &'static str,
-    pub autostart_title: &'static str,
-    pub model_job_failed: &'static str,
-    pub share_failed_title: &'static str,
-    pub removed_device: &'static str,
-    pub bad_response: &'static str,
-    pub nav_models: &'static str,
-    pub nav_general: &'static str,
-    pub ready_title: &'static str,
-    pub ready_body: &'static str,
-    pub none_title: &'static str,
-    pub none_body: &'static str,
-    pub get_ollama: &'static str,
-    pub connected: &'static str,
-    pub not_running: &'static str,
-    pub swap_desc: &'static str,
-    pub addresses: &'static str,
-    pub addresses_desc: &'static str,
-    pub updates_desc: &'static str,
-    pub size_label: &'static str,
-    pub auto: &'static str,
-    pub version: &'static str,
-    pub alerts_title: &'static str,
-    pub alerts_desc: &'static str,
-    pub gpu_temp: &'static str,
-    pub vram_usage: &'static str,
-    pub devices_optional: &'static str,
-    pub share_title: &'static str,
-    pub share_desc: &'static str,
-    pub add_title: &'static str,
-    pub add_desc: &'static str,
-    pub clean: &'static str,
-    pub clean_memory: &'static str,
-    pub clean_none: &'static str,
+/// 문구 목록을 한 번만 적고, 시험에서 빠짐없이 훑을 수 있게 한다.
+macro_rules! texts {
+    ($($name:ident),+ $(,)?) => {
+        pub struct Text {
+            $(pub $name: &'static str,)+
+        }
+
+        impl Text {
+            #[cfg(test)]
+            fn all(&self) -> Vec<(&'static str, &'static str)> {
+                vec![$((stringify!($name), self.$name)),+]
+            }
+        }
+    };
+}
+
+texts! {
+    this_pc,
+    status_loaded,
+    status_loading,
+    status_idle,
+    status_offline,
+    no_loaded_model,
+    no_llm_running,
+    device_offline,
+    start_ollama,
+    toggle_ollama,
+    change_model,
+    select_model,
+    unload,
+    unloading_model,
+    memory,
+    not_detected,
+    no_switchable_models,
+    no_installed_models,
+    select_device,
+    disconnected,
+    restart,
+    download,
+    hide,
+    unpin,
+    pin,
+    expand,
+    compact,
+    settings,
+    settings_ellipsis,
+    hide_widget,
+    show_widget,
+    click_through,
+    unload_model,
+    autostart_win,
+    copy_pc_code,
+    open_config,
+    check_updates,
+    quit,
+    settings_title,
+    sec_alerts,
+    sec_devices,
+    lm_token,
+    theme_label,
+    language_label,
+    lang_auto,
+    theme_light,
+    theme_dark,
+    chk_swap,
+    chk_updates,
+    copy_code_btn,
+    code_placeholder,
+    add,
+    remove,
+    save_failed_title,
+    err_bad_url,
+    err_bad_code,
+    code_title,
+    code_copied_title,
+    share_not_running,
+    no_network_addr,
+    copy_failed,
+    copied_tailscale,
+    copied_lan,
+    vram_warn_title,
+    busy_notice,
+    ollama_missing,
+    config_err_default,
+    config_err_keep,
+    update_done_title,
+    update_apply_err,
+    hotkey_title,
+    hotkey_taken,
+    autostart_title,
+    model_job_failed,
+    share_failed_title,
+    removed_device,
+    bad_response,
+    nav_models,
+    nav_general,
+    ready_title,
+    ready_body,
+    none_title,
+    none_body,
+    get_ollama,
+    connected,
+    not_running,
+    swap_desc,
+    addresses,
+    addresses_desc,
+    updates_desc,
+    size_label,
+    auto,
+    version,
+    alerts_title,
+    alerts_desc,
+    gpu_temp,
+    vram_usage,
+    devices_optional,
+    share_title,
+    share_desc,
+    add_title,
+    add_desc,
+    clean,
+    clean_memory,
+    clean_none,
 }
 
 const KO: Text = Text {
@@ -1342,5 +1347,47 @@ mod tests {
             assert!(!lang.devices_bar_count(4).is_empty());
             assert!(!lang.cores("16 cores").is_empty());
         }
+    }
+
+    /// REG-004: 한꺼번에 찾아 바꾸다 문구가 비거나 다른 낱말로 망가지면 잡아낸다.
+    #[test]
+    fn no_text_is_empty_or_corrupted() {
+        let hangul = |c: char| ('가'..='힣').contains(&c);
+        let kana = |c: char| ('ぁ'..='ヿ').contains(&c) && c != '・';
+        for lang in Lang::ALL {
+            let t = lang.text();
+            let made = [
+                ("memory_freed", lang.memory_freed(1.5), "1.5"),
+                ("installed_count", lang.installed_count(3), "3"),
+                ("sheet_installed_count", lang.sheet_installed_count(3), "3"),
+                ("devices_bar_count", lang.devices_bar_count(4), "4"),
+                ("devices_short_count", lang.devices_short_count(4), "4"),
+                ("until_time", lang.until_time("14:45"), "14:45"),
+                ("cores", lang.cores("16 cores"), "16"),
+                ("update_ready", lang.update_ready("v9.9.9"), "v9.9.9"),
+                ("update_manual", lang.update_manual("v9.9.9"), "v9.9.9"),
+                ("tray_restart_update", lang.tray_restart_update("v9.9.9"), "v9.9.9"),
+                ("tray_download_update", lang.tray_download_update("v9.9.9"), "v9.9.9"),
+                ("updated_to", lang.updated_to("9.9.9"), "9.9.9"),
+                ("vram_shortage_body", lang.vram_shortage_body("qwen3", 21.5, 3.2), "qwen3"),
+                ("gpu_hot", lang.gpu_hot(91), "91"),
+                ("vram_full", lang.vram_full(96), "96"),
+            ];
+            for (name, text, value) in &made {
+                assert!(text.contains(value), "{lang:?} {name}: {text}");
+            }
+            let fixed = t.all().into_iter().map(|(n, s)| (n, s.to_string()));
+            for (name, text) in fixed.chain(made.into_iter().map(|(n, s, _)| (n, s))) {
+                let at = format!("{lang:?} {name}: {text:?}");
+                assert!(!text.trim().is_empty() && text.trim() == text, "비었거나 앞뒤가 비어 있음 - {at}");
+                // "숨기기"의 뒷부분이 다른 낱말로 바뀐 적이 있다.
+                for broken in ["숨\u{C7A5}\u{BE44}", "\u{FFFD}", "{", "}", "**", "TODO"] {
+                    assert!(!text.contains(broken), "깨진 글자 {broken:?} - {at}");
+                }
+                assert!(lang == Lang::Ko || !text.contains(hangul), "한글이 섞임 - {at}");
+                assert!(lang == Lang::Ja || !text.contains(kana), "가나가 섞임 - {at}");
+            }
+        }
+        assert_eq!((KO.hide, KO.hide_widget), ("숨기기", "위젯 숨기기"));
     }
 }

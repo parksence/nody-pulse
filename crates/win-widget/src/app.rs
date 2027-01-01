@@ -1,7 +1,7 @@
 //! 위젯 창과 메시지 처리.
 
 use crate::platform::{self, Tray};
-use crate::renderer::{window_size, HitAction, PulseRenderer, Sheet, UiFlags, SHEET_ROWS};
+use crate::renderer::{window_size, HitAction, PulseRenderer, Sheet, UiFlags, HEADER_H, SHEET_ROWS};
 use crate::settings;
 use crate::state::{device_id, ActiveNode, AppShared, Update, Wake};
 use crate::{updater, worker};
@@ -27,11 +27,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, UnregisterHotKey, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -42,6 +41,10 @@ pub const WM_APP_REFRESH: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_CONFIG: u32 = WM_APP + 3;
 pub const WM_APP_BALLOON: u32 = WM_APP + 4;
+/// 이 PC의 LLM 상태가 달라졌다. 열려 있는 설정 창이 이 신호로 화면을 맞춘다.
+pub const WM_APP_LLM: u32 = WM_APP + 5;
+/// 시작 작업이 끝난 뒤 한 번만 울려 쓰지 않는 메모리를 돌려준다.
+const TRIM_TIMER: usize = 1;
 const HOTKEY_TOGGLE: i32 = 1;
 
 const CMD_TOGGLE_VIS: usize = 2001;
@@ -147,9 +150,8 @@ pub fn run() -> windows::core::Result<()> {
         let (file, config, config_ok) = ConfigFile::open(config_path.clone());
         let (hw_tx, hw_rx) = mpsc::channel();
         let (llm_tx, llm_rx) = mpsc::channel();
-        let (remote_tx, remote_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
-        let shared = AppShared::new(config, config_path, hw_tx, llm_tx, remote_tx, update_tx);
+        let shared = AppShared::new(config, config_path, hw_tx, llm_tx, update_tx);
         let config = shared.config();
 
         let hinstance = GetModuleHandleW(None)?;
@@ -217,12 +219,12 @@ pub fn run() -> windows::core::Result<()> {
 
         shared.wake(Wake::Now);
         shared.sync_server();
-        let [a, b, c, d] = std::array::from_fn(|_| Arc::clone(&shared));
+        let [a, b, c] = std::array::from_fn(|_| Arc::clone(&shared));
         let workers = [
             std::thread::spawn(move || worker::hardware_loop(a, hw_rx, file)),
             std::thread::spawn(move || worker::llm_loop(b, llm_rx)),
         ];
-        std::thread::spawn(move || worker::remote_loop(d, remote_rx));
+        worker::start_remotes(&shared);
         std::thread::spawn(move || updater::run(c, update_rx));
         let lang = shared.lang();
         let t = lang.text();
@@ -237,10 +239,11 @@ pub fn run() -> windows::core::Result<()> {
         }
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, TRIM_TIMER, 3000, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
-            if settings::handle_dialog_key(&msg) {
+            if settings::handle_message(&msg) {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -341,7 +344,7 @@ fn toggle_visibility(hwnd: HWND) {
             shared.visible.store(false, Ordering::Relaxed);
             let _ = ShowWindow(hwnd, SW_HIDE);
             // 숨길 때 당장 쓰지 않는 메모리 페이지를 OS에 돌려준다.
-            let _ = EmptyWorkingSet(GetCurrentProcess());
+            platform::trim_self();
         } else {
             shared.visible.store(true, Ordering::Relaxed);
             let _ = SetWindowPos(hwnd, z_order(pinned), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -423,7 +426,13 @@ fn apply_action(hwnd: HWND, action: HitAction) {
             resize_widget(hwnd);
         }
         HitAction::CloseSheet => flags(|f| f.sheet = Sheet::None),
-        HitAction::OpenModels => flags(|f| (f.sheet, f.sheet_offset, f.compact) = (Sheet::Models, 0, false)),
+        HitAction::OpenModels => {
+            flags(|f| (f.sheet, f.sheet_offset, f.compact) = (Sheet::Models, 0, false));
+            // 설치 목록은 1분 동안 다시 묻지 않으므로, 펼칠 때 새로 받은 모델까지 확인한다.
+            if let Some(shared) = shared() {
+                shared.wake(Wake::Now);
+            }
+        }
         // 간단히 보기에는 목록을 펼칠 자리가 없어 자세히 보기로 바꾼다.
         HitAction::OpenDevices => flags(|f| (f.sheet, f.sheet_offset, f.compact) = (Sheet::Devices, 0, false)),
         HitAction::PickModel(model) => {
@@ -554,6 +563,7 @@ fn run_command(hwnd: HWND, id: usize) {
                     s.balloon(s.lang().text().autostart_title, e);
                 }
             }
+            settings::refresh_autostart();
         }
         CMD_SETTINGS => {
             if let Some(s) = shared() {
@@ -613,6 +623,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             apply_theme(hwnd);
             resize_widget(hwnd);
+            if let Some(shared) = shared() {
+                worker::start_remotes(&shared);
+            }
+            settings::refresh();
+        }
+        WM_APP_LLM => settings::refresh(),
+        WM_TIMER if wparam.0 == TRIM_TIMER => {
+            let _ = KillTimer(hwnd, TRIM_TIMER);
+            platform::trim_self();
         }
         WM_SETTINGCHANGE => apply_theme(hwnd),
         WM_APP_REFRESH => {
@@ -680,7 +699,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             match hit {
                 Some((y, HitAction::DragHeader)) if msg == WM_LBUTTONDBLCLK => {
-                    if y <= 44.0 {
+                    if y <= HEADER_H {
                         apply_action(hwnd, HitAction::ToggleCompact);
                     }
                 }

@@ -51,6 +51,25 @@ struct ServerStatus {
 pub struct LlmMonitor {
     agent: ureq::Agent,
     slots: Vec<(Provider, AdaptiveBackoff, Option<Instant>)>,
+    tags: Option<TagCache>,
+}
+
+/// Ollama에 설치된 모델 목록. 거의 바뀌지 않아 매번 묻지 않는다.
+struct TagCache {
+    base: String,
+    at: Instant,
+    installed: Vec<InstalledModel>,
+    /// 새로 받아 온 목록에도 없던 실행 중 모델. 이것 때문에 매번 다시 묻지 않는다.
+    unlisted: Vec<String>,
+}
+
+const TAGS_TTL: Duration = Duration::from_secs(60);
+
+impl TagCache {
+    fn is_fresh(&self, base: &str, ps: &OllamaPs) -> bool {
+        let known = |name: &String| self.unlisted.contains(name) || self.installed.iter().any(|m| m.name == *name);
+        self.base == base && self.at.elapsed() < TAGS_TTL && ps.models.iter().all(|m| known(&m.name))
+    }
 }
 
 impl Default for LlmMonitor {
@@ -67,7 +86,7 @@ impl LlmMonitor {
             .timeout_write(Duration::from_millis(400))
             .build();
         let slots = Provider::ALL.map(|p| (p, AdaptiveBackoff::new(1_500, 20_000), None)).to_vec();
-        Self { agent, slots }
+        Self { agent, slots, tags: None }
     }
 
     pub fn poll(&mut self, ep: &Endpoints, vram_total_mb: u64, force: bool) -> LlmSnapshot {
@@ -80,7 +99,7 @@ impl LlmMonitor {
             if waiting && !force {
                 continue;
             }
-            match read_server(&self.agent, ep, *provider) {
+            match read_server(&self.agent, ep, *provider, &mut self.tags, force) {
                 Some(status) => {
                     backoff.on_success();
                     *offline_since = None;
@@ -96,14 +115,31 @@ impl LlmMonitor {
     }
 }
 
-fn read_server(agent: &ureq::Agent, ep: &Endpoints, p: Provider) -> Option<ServerStatus> {
+/// 설치 목록은 1분 동안 다시 쓰고, 목록에 없는 모델이 돌고 있거나 `force`면 새로 받는다.
+fn read_ollama(agent: &ureq::Agent, base: &str, cache: &mut Option<TagCache>, force: bool) -> Option<ServerStatus> {
+    let ps: OllamaPs = get_json(agent, &format!("{base}/api/ps"), "")?;
+    if force || !cache.as_ref().is_some_and(|c| c.is_fresh(base, &ps)) {
+        // 받지 못했으면 다음 조회에서 다시 묻는다.
+        *cache = get_json::<OllamaTags>(agent, &format!("{base}/api/tags"), "").map(|tags| {
+            let installed = installed_from(tags);
+            let unlisted = ps.models.iter().map(|m| &m.name).filter(|n| installed.iter().all(|i| i.name != **n)).cloned().collect();
+            TagCache { base: base.to_string(), at: Instant::now(), installed, unlisted }
+        });
+    }
+    let installed = cache.as_ref().map(|c| c.installed.clone()).unwrap_or_default();
+    Some(ServerStatus { installed, loaded: loaded_from(ps) })
+}
+
+fn read_server(
+    agent: &ureq::Agent,
+    ep: &Endpoints,
+    p: Provider,
+    tags: &mut Option<TagCache>,
+    force: bool,
+) -> Option<ServerStatus> {
     let base = ep.base(p);
     match p {
-        Provider::Ollama => {
-            let ps: OllamaPs = get_json(agent, &format!("{base}/api/ps"), "")?;
-            let tags: OllamaTags = get_json(agent, &format!("{base}/api/tags"), "").unwrap_or_default();
-            Some(from_ollama(ps, tags))
-        }
+        Provider::Ollama => read_ollama(agent, base, tags, force),
         Provider::LmStudio => {
             let token = &ep.lm_studio_token;
             if let Some(v1) = get_json::<LmV1>(agent, &format!("{base}/api/v1/models"), token) {
@@ -274,7 +310,7 @@ struct OllamaRunning {
     expires_at: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct OllamaTags {
     #[serde(default)]
     models: Vec<OllamaTag>,
@@ -293,30 +329,27 @@ struct OllamaDetails {
     quantization_level: Option<String>,
 }
 
-fn from_ollama(ps: OllamaPs, tags: OllamaTags) -> ServerStatus {
-    let loaded = ps
-        .models
-        .into_iter()
-        .map(|m| LoadedModel {
-            instance_id: m.name.clone(),
-            name: m.name,
-            provider: Provider::Ollama,
-            vram_mb: m.size_vram.or(m.size).unwrap_or(0) / 1_048_576,
-            ttl_label: m.expires_at.as_deref().map(expiry_hint).unwrap_or_default(),
-        })
-        .collect();
-    let mut installed: Vec<_> = tags
-        .models
-        .into_iter()
-        .map(|m| InstalledModel {
-            name: m.name,
-            size_bytes: m.size,
-            quant: m.details.and_then(|d| d.quantization_level).unwrap_or_default(),
-            provider: Provider::Ollama,
-        })
-        .collect();
+fn loaded_from(ps: OllamaPs) -> Vec<LoadedModel> {
+    let model = |m: OllamaRunning| LoadedModel {
+        instance_id: m.name.clone(),
+        name: m.name,
+        provider: Provider::Ollama,
+        vram_mb: m.size_vram.or(m.size).unwrap_or(0) / 1_048_576,
+        ttl_label: m.expires_at.as_deref().map(expiry_hint).unwrap_or_default(),
+    };
+    ps.models.into_iter().map(model).collect()
+}
+
+fn installed_from(tags: OllamaTags) -> Vec<InstalledModel> {
+    let model = |m: OllamaTag| InstalledModel {
+        name: m.name,
+        size_bytes: m.size,
+        quant: m.details.and_then(|d| d.quantization_level).unwrap_or_default(),
+        provider: Provider::Ollama,
+    };
+    let mut installed: Vec<_> = tags.models.into_iter().map(model).collect();
     installed.sort_by(|a, b| a.name.cmp(&b.name));
-    ServerStatus { installed, loaded }
+    installed
 }
 
 #[derive(Deserialize)]
@@ -464,6 +497,16 @@ mod tests {
 
     /// 경로별로 정해 둔 응답을 돌려주고 받은 POST를 기록하는 서버.
     fn fake_server(routes: &'static [(&'static str, u16, &'static str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+        let (url, posts, _) = recording_server(routes);
+        (url, posts)
+    }
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// 주소, 받은 POST, 받은 GET 경로
+    fn recording_server(routes: &'static [(&'static str, u16, &'static str)]) -> (String, Log, Log) {
+        let asked = Log::default();
+        let gets = Arc::clone(&asked);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -490,7 +533,9 @@ mod tests {
                 let mut body = vec![0; len];
                 reader.read_exact(&mut body).unwrap();
                 let path = first.split(' ').nth(1).unwrap().to_string();
-                if first.starts_with("POST") {
+                if first.starts_with("GET") {
+                    gets.lock().unwrap().push(path.clone());
+                } else {
                     seen.lock().unwrap().push(format!("{path} {auth} {}", String::from_utf8(body).unwrap()));
                 }
                 let (code, reply) =
@@ -499,7 +544,7 @@ mod tests {
                 let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
             }
         });
-        (url, log)
+        (url, log, asked)
     }
 
     fn endpoints() -> Endpoints {
@@ -537,6 +582,34 @@ mod tests {
         let names: Vec<_> = s.installed.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["a", "c", "google/gemma", "qwen"]);
         assert_eq!(s.installed[0].size_gb_str(), "9.2 GB");
+    }
+
+    #[test]
+    fn ollama_tags_are_cached_until_forced_or_stale() {
+        let (ollama, _, gets) = recording_server(OLLAMA);
+        let ep = Endpoints { ollama, ..endpoints() };
+        let count = |path: &str| gets.lock().unwrap().iter().filter(|p| *p == path).count();
+        let mut m = LlmMonitor::new();
+        let first = m.poll(&ep, 0, false);
+        for _ in 0..4 {
+            assert_eq!(m.poll(&ep, 0, false), first);
+        }
+        // "b"는 목록에 없지만 이미 확인했으므로 다시 묻지 않는다.
+        assert_eq!((count("/api/ps"), count("/api/tags")), (5, 1));
+        m.poll(&ep, 0, true);
+        assert_eq!(count("/api/tags"), 2, "force면 새로 받는다");
+
+        // 목록에 없는 모델이 새로 돌고 있으면 새로 받는다.
+        m.tags.as_mut().unwrap().installed.retain(|i| i.name != "a");
+        m.poll(&ep, 0, false);
+        assert_eq!(count("/api/tags"), 3);
+
+        // 1분이 지나면 새로 받는다.
+        if let Some(old) = Instant::now().checked_sub(TAGS_TTL) {
+            m.tags.as_mut().unwrap().at = old;
+            m.poll(&ep, 0, false);
+            assert_eq!(count("/api/tags"), 4);
+        }
     }
 
     #[test]

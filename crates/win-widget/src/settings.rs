@@ -16,7 +16,7 @@ use nody_pulse_core::i18n::{Lang, Text};
 use std::cell::RefCell;
 use std::sync::Arc;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush, D2D1_FACTORY_TYPE_SINGLE_THREADED,
@@ -29,13 +29,12 @@ use windows::Win32::Graphics::Gdi::{
     HFONT, HGDIOBJ, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
-const TIMER: usize = 1;
 const OLLAMA_SITE: &str = "https://ollama.com/download";
 
 struct Window {
@@ -44,7 +43,8 @@ struct Window {
     page: Page,
     device_page: usize,
     error: Option<(usize, String)>,
-    message: Option<String>,
+    message: Option<(String, String)>,
+    autostart: bool,
     lang: Lang,
     dark: bool,
     scene: Scene,
@@ -67,8 +67,11 @@ fn with<R>(f: impl FnOnce(&mut Window) -> R) -> Option<R> {
     WINDOW.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
-/// Tab 이동과 Enter·Esc를 처리한다. 메시지 루프에서 부른다.
-pub fn handle_dialog_key(msg: &MSG) -> bool {
+/// Tab 이동과 Enter·Esc를 처리하고, 마우스가 벗어난 버튼의 강조를 지운다. 메시지 루프에서 부른다.
+pub fn handle_message(msg: &MSG) -> bool {
+    if msg.message == WM_MOUSELEAVE && with(|d| d.hot != 0 && d.find(d.hot) == Some(msg.hwnd)) == Some(true) {
+        unsafe { set_hot(0) };
+    }
     with(|d| d.hwnd).is_some_and(|h| unsafe { IsDialogMessageW(h, msg) }.as_bool())
 }
 
@@ -80,6 +83,17 @@ pub fn show(shared: &Arc<AppShared>) {
             shared.balloon(shared.lang().text().settings, e.message());
         }
     }
+}
+
+/// LLM 상태나 설정이 바뀌었을 때 메인 창이 부른다. 창이 닫혀 있으면 아무 일도 하지 않는다.
+pub fn refresh() {
+    unsafe { rebuild() };
+}
+
+/// 트레이 메뉴에서 자동 실행을 바꿨을 때처럼 설정 파일 밖의 값이 달라졌을 때 부른다.
+pub fn refresh_autostart() {
+    with(|d| d.autostart = platform::autostart_enabled());
+    refresh();
 }
 
 unsafe fn create(shared: &Arc<AppShared>) -> windows::core::Result<()> {
@@ -105,6 +119,7 @@ unsafe fn create(shared: &Arc<AppShared>) -> windows::core::Result<()> {
         device_page: 0,
         error: None,
         message: None,
+        autostart: platform::autostart_enabled(),
         lang,
         dark: false,
         scene: Scene::default(),
@@ -128,7 +143,6 @@ unsafe fn create(shared: &Arc<AppShared>) -> windows::core::Result<()> {
     let x = ((GetSystemMetrics(SM_CXSCREEN) - w) / 2).max(0);
     let y = ((GetSystemMetrics(SM_CYSCREEN) - h) / 2).max(0);
     SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW)?;
-    SetTimer(hwnd, TIMER, 500, None);
     focus(id::NAV);
     Ok(())
 }
@@ -183,7 +197,7 @@ unsafe fn restyle() {
             d.fonts = fonts;
         }
         let old = (d.font, d.field_brush);
-        let face = HSTRING::from(d.lang.win_dialog_font());
+        let face = HSTRING::from(d.fonts.ui);
         d.font = CreateFontW(-d.px(13.0), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, &face);
         d.field_brush = CreateSolidBrush(colorref(d.palette().fill));
         (d.hwnd, old, d.font, d.dark, d.lang.text().settings_title, d.children.iter().map(|(_, h)| *h).collect::<Vec<_>>())
@@ -219,11 +233,12 @@ unsafe fn rebuild() {
                 lang: d.lang,
                 cfg: &cfg,
                 llm: &s.local.snap.llm,
-                autostart: platform::autostart_enabled(),
+                autostart: d.autostart,
                 sharing: d.shared.is_sharing_active(),
                 device_page: d.device_page,
                 error: d.error.clone(),
                 message: d.message.clone(),
+                note_height: &|s, w| d.fonts.measure(&d.fonts.notice, s, w).1,
             })
         };
         if next == d.scene && stale != Some(true) {
@@ -307,6 +322,7 @@ fn tone(p: &Palette, t: Tone) -> u32 {
         Tone::Dim => p.dim,
         Tone::Good => p.good,
         Tone::Danger => p.danger,
+        Tone::Accent => p.accent_text,
         Tone::White => 0xFFFFFF,
     }
 }
@@ -314,18 +330,17 @@ fn tone(p: &Palette, t: Tone) -> u32 {
 unsafe fn draw_scene(c: &Canvas, s: &Scene) {
     c.rt.Clear(Some(&color(c.p.bg, 1.0)));
     c.rt.FillRectangle(&rect(0.0, 0.0, scene::SIDE, scene::H), c.paint_with(c.p.track, 1.0));
+    c.rt.FillRectangle(&rect(scene::SIDE - 1.0, 0.0, scene::SIDE, scene::H), c.paint_with(c.p.divider, 1.0));
     for a in &s.art {
         match a {
-            Art::Card(r) => c.round(*r, 12.0, c.p.card),
+            Art::Card(r) => c.card(*r, 14.0, c.p.card),
             Art::Track(r) => c.round(*r, 9.0, c.p.fill),
-            Art::Line(y) => {
-                let r = rect(scene::SIDE + 40.0, *y, scene::W - 24.0, *y + 1.0);
-                c.rt.FillRectangle(&r, c.paint_with(c.p.fill, 1.0));
-            }
+            Art::Callout(r) => c.round(*r, 10.0, c.p.accent_soft),
+            Art::Line(y) => c.line(scene::L + scene::IN, scene::R - scene::IN, *y),
             Art::Dot(x, y, r, t) => c.dot(*x, *y, *r, tone(c.p, *t)),
             Art::Text(face, text, r, t, align) => {
                 let font = match face {
-                    Face::Heading => &c.fonts.value,
+                    Face::Heading => &c.fonts.heading,
                     Face::Title => &c.fonts.title,
                     Face::Body => &c.fonts.body,
                     Face::Strong => &c.fonts.strong,
@@ -343,7 +358,7 @@ unsafe fn draw_scene(c: &Canvas, s: &Scene) {
     }
     for child in &s.children {
         if matches!(child.look, Look::Edit { .. }) {
-            c.round(child.r, 8.0, c.p.fill);
+            c.card(child.r, 8.0, c.p.fill);
         }
     }
 }
@@ -369,19 +384,21 @@ unsafe fn draw_child(c: &Canvas, child: &Child, at: Pointer) {
     let mut radius = 8.0;
     match child.look {
         Look::Nav { icon, on } => {
+            radius = 10.0;
             if on || hover {
-                c.round(all, 8.0, if on { p.accent } else { p.fill_hover });
+                c.round(all, radius, if on { p.accent_soft } else { p.fill_hover });
             }
-            let fg = if on { 0xFFFFFF } else { p.text };
-            c.text(&c.fonts.icon, icon, rect(8.0, 0.0, 32.0, h), fg, CENTER);
-            c.text(if on { &c.fonts.strong } else { &c.fonts.body }, &child.text, rect(38.0, 0.0, w - 4.0, h), fg, LEFT);
+            let fg = if on { p.accent_text } else { p.text };
+            c.text(&c.fonts.icon, icon, rect(10.0, 0.0, 32.0, h), fg, CENTER);
+            c.text(if on { &c.fonts.strong } else { &c.fonts.body }, &child.text, rect(40.0, 0.0, w - 6.0, h), fg, LEFT);
         }
         Look::Toggle(on) => {
-            let r = rect(1.0, 1.0, w - 1.0, h - 1.0);
+            // 다른 컨트롤과 오른쪽 끝이 맞도록 너비를 꽉 채운다.
+            let r = rect(0.0, 1.0, w, h - 1.0);
             radius = 13.0;
             c.round(r, radius, if on { p.good } else { p.switch_off });
             let x = if on { w - 14.0 } else { 14.0 };
-            c.dot(x, h / 2.0, 11.0, 0xFFFFFF);
+            c.dot(x, h / 2.0, 10.5, 0xFFFFFF);
         }
         Look::Segment(on) => {
             if on {
@@ -408,12 +425,12 @@ unsafe fn draw_child(c: &Canvas, child: &Child, at: Pointer) {
                 c.round(all, 8.0, p.fill);
             }
             c.text(&c.fonts.body, &child.text, rect(12.0, 0.0, w - 30.0, h), p.text, LEFT);
-            c.text(&c.fonts.icon, glyph::RIGHT, rect(w - 28.0, 0.0, w - 10.0, h), p.dim, CENTER);
+            c.text(&c.fonts.icon, glyph::RIGHT, rect(w - 26.0, 0.0, w - 12.0, h), p.sub, RIGHT);
         }
         Look::Menu => {
             c.round(all, 8.0, if hover { p.fill_hover } else { p.fill });
             c.text(&c.fonts.body, &child.text, rect(12.0, 0.0, w - 28.0, h), p.text, LEFT);
-            c.text(&c.fonts.icon, glyph::DOWN, rect(w - 26.0, 0.0, w - 8.0, h), p.dim, CENTER);
+            c.text(&c.fonts.icon, glyph::DOWN, rect(w - 28.0, 0.0, w - 10.0, h), p.sub, CENTER);
         }
         Look::Back => {
             if hover {
@@ -503,11 +520,16 @@ unsafe fn add_device() {
             });
             with(|d| {
                 d.error = None;
+                d.message = None;
                 d.device_page = usize::MAX; // 방금 넣은 장비가 있는 마지막 쪽
             });
         }
         Err(_) => {
-            with(|d| d.error = Some((id::CODE, lang.text().err_bad_code.to_string())));
+            with(|d| {
+                // 방금 한 일의 결과만 보여 준다.
+                d.message = None;
+                d.error = Some((id::CODE, lang.text().err_bad_code.to_string()));
+            });
             let _ = SetFocus(h);
         }
     }
@@ -537,9 +559,8 @@ pub fn copy_code(shared: &AppShared, owner: HWND) {
 }
 
 fn copy_inline(shared: &AppShared, owner: HWND) {
-    let (ok, title, text) = copy_result(shared, owner);
-    let text = text.replace("\n\n", "\n");
-    with(|d| d.message = Some(if ok { format!("{title}\n{text}") } else { text }));
+    let (_, title, text) = copy_result(shared, owner);
+    with(|d| (d.message, d.error) = (Some((title.to_string(), text.replace("\n\n", "\n"))), None));
 }
 
 unsafe fn pick_language(hwnd: HWND) {
@@ -555,6 +576,7 @@ unsafe fn pick_language(hwnd: HWND) {
     let _ = GetWindowRect(button, &mut r);
     let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, r.right, r.bottom + 2, 0, hwnd, None).0 as usize;
     let _ = DestroyMenu(menu);
+    set_hot(0); // 메뉴가 떠 있는 동안 벗어난 마우스는 알림이 오지 않는다.
     if let Some((key, _)) = picked.checked_sub(1).and_then(|n| options.get(n)) {
         change(|c| c.language = key.to_string());
     }
@@ -593,6 +615,7 @@ unsafe fn act(hwnd: HWND, id: usize) {
             if let Err(e) = platform::set_autostart(!platform::autostart_enabled()) {
                 shared.balloon(shared.lang().text().autostart_title, e);
             }
+            with(|d| d.autostart = platform::autostart_enabled());
         }
         id::UPDATES => change(|c| c.check_updates = !c.check_updates),
         id::CHECK_UPDATE => shared.check_update(),
@@ -608,8 +631,11 @@ unsafe fn act(hwnd: HWND, id: usize) {
         }
         id::COPY => copy_inline(&shared, hwnd),
         id::MORE => {
-            let pages = shared.config().device_list().len().div_ceil(scene::DEVICES_PER_PAGE).max(1);
-            with(|d| d.device_page = (d.device_page.min(pages - 1) + 1) % pages);
+            let count = shared.config().device_list().len();
+            with(|d| {
+                let pages = count.div_ceil(scene::devices_per_page(d.message.is_some())).max(1);
+                d.device_page = (d.device_page.min(pages - 1) + 1) % pages;
+            });
         }
         id::ADD => add_device(),
         _ if (id::NAV..id::NAV + scene::NAV.len()).contains(&id) => {
@@ -635,9 +661,20 @@ unsafe fn act(hwnd: HWND, id: usize) {
 unsafe fn set_hot(next: usize) {
     let changed = with(|d| {
         let prev = std::mem::replace(&mut d.hot, next);
-        (prev != next).then(|| [d.find(prev), d.find(next)])
+        (prev != next).then(|| (d.find(prev), d.find(next)))
     });
-    for h in changed.flatten().into_iter().flatten().flatten() {
+    let Some((prev, next)) = changed.flatten() else { return };
+    if let Some(h) = next {
+        // 창 밖으로 곧장 나가면 WM_SETCURSOR가 오지 않으므로 벗어날 때 알려 달라고 한다.
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: h,
+            dwHoverTime: 0,
+        };
+        let _ = TrackMouseEvent(&mut track);
+    }
+    for h in [prev, next].into_iter().flatten() {
         let _ = InvalidateRect(h, None, false);
     }
 }
@@ -716,15 +753,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             set_hot(hot.unwrap_or(0));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_TIMER => {
-            // 마우스가 창을 벗어나면 강조를 지운다.
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let under = WindowFromPoint(pt);
-            if with(|d| d.hot != 0 && d.find(d.hot) != Some(under)) == Some(true) {
-                set_hot(0);
-            }
-            // 서버가 켜지거나 설정 파일이 바뀐 것도 바로 보여 준다.
+        // 다른 곳에서 바꾼 자동 실행과 Windows 색 모드를 창으로 돌아올 때 맞춘다.
+        WM_ACTIVATE if wparam.0 & 0xFFFF != 0 => {
+            refresh_autostart();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETTINGCHANGE => {
             rebuild();
             LRESULT(0)
         }
@@ -746,11 +780,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         // 자식 창이 사라지기 전에 비워서, 닫히는 중에 온 신호가 창을 다시 짜지 않게 한다.
         WM_DESTROY => {
-            let _ = KillTimer(hwnd, TIMER);
             if let Some(d) = WINDOW.with(|d| d.borrow_mut().take()) {
                 let _ = DeleteObject(HGDIOBJ(d.font.0));
                 let _ = DeleteObject(HGDIOBJ(d.field_brush.0));
             }
+            platform::trim_self();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

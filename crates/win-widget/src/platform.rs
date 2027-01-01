@@ -16,7 +16,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, EnumProcesses};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
 };
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD, NIM_DELETE,
@@ -129,6 +129,13 @@ pub fn trim_memory() -> u64 {
     }
     std::thread::sleep(std::time::Duration::from_millis(300));
     available_mb().saturating_sub(before)
+}
+
+/// 이 프로그램이 당장 쓰지 않는 메모리 페이지를 OS에 돌려준다.
+pub fn trim_self() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 
 pub fn open(target: &str) {

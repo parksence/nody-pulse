@@ -24,6 +24,8 @@ pub struct GpuCounters {
     engine: isize,
     memory: isize,
     adapters: Vec<Adapter>,
+    /// 성능 카운터 응답을 받는 자리. 잴 때마다 새로 만들지 않고 다시 쓴다.
+    buf: Vec<u64>,
 }
 
 impl GpuCounters {
@@ -44,7 +46,7 @@ impl GpuCounters {
             }
             let ok = PdhAddEnglishCounterW(query, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut engine) == 0
                 && PdhAddEnglishCounterW(query, w!("\\GPU Adapter Memory(*)\\Dedicated Usage"), 0, &mut memory) == 0;
-            let me = Self { query, engine, memory, adapters };
+            let me = Self { query, engine, memory, adapters, buf: Vec::new() };
             if !ok {
                 return None;
             }
@@ -55,8 +57,8 @@ impl GpuCounters {
 
     pub fn sample(&mut self) -> Vec<GpuInfo> {
         unsafe { PdhCollectQueryData(self.query) };
-        let util = utilization_by_adapter(&read_array(self.engine));
-        let mem = read_array(self.memory);
+        let util = utilization_by_adapter(&read_array(self.engine, &mut self.buf));
+        let mem = read_array(self.memory, &mut self.buf);
         self.adapters
             .iter()
             .map(|a| GpuInfo {
@@ -129,14 +131,14 @@ fn utilization_by_adapter(rows: &[(String, f64)]) -> HashMap<String, f64> {
     out
 }
 
-fn read_array(counter: isize) -> Vec<(String, f64)> {
+fn read_array(counter: isize, buf: &mut Vec<u64>) -> Vec<(String, f64)> {
     unsafe {
         let (mut bytes, mut count) = (0u32, 0u32);
         if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None) != PDH_MORE_DATA {
             return Vec::new();
         }
         // 구조체 배열 뒤에 이름 문자열이 이어지므로 8바이트 정렬 버퍼로 받는다.
-        let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
+        buf.resize((bytes as usize).div_ceil(8), 0);
         let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
         if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, Some(items)) != 0 {
             return Vec::new();
