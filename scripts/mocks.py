@@ -4,6 +4,7 @@
 """
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -214,4 +215,9 @@ if __name__ == "__main__":
     LmStudio(21234)
     LlamaCpp(28080)
     Agent(29434)
+    for path in sys.argv[1:]:
+        with open(path, "rb") as f:
+            files = {os.path.basename(path): f.read()}
+        Releases(39500, files, "v9.9.9")
+        Releases(39501, files, "v9.9.9").corrupt = True
     threading.Event().wait()

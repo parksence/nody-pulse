@@ -2,11 +2,18 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="$ROOT/dist/NodyPulse.app"
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+APP="${APP_OUT:-$ROOT/dist/NodyPulse.app}"
+# 업데이트 테스트는 다른 버전 번호로 빌드한다.
+VERSION="${APP_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)}"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+ICONS="$(mktemp -d)/AppIcon.iconset"
+mkdir "$ICONS"
+swift "$ROOT/macos/make-icon.swift" "$ICONS"
+iconutil -c icns "$ICONS" -o "$APP/Contents/Resources/AppIcon.icns"
+rm -rf "$(dirname "$ICONS")"
 
 swiftc -O -whole-module-optimization -target arm64-apple-macos13.0 \
   "$ROOT"/macos/Sources/*.swift -o "$APP/Contents/MacOS/NodyPulse"
@@ -17,6 +24,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>NodyPulse</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>com.nodytech.pulse</string>
   <key>CFBundleName</key><string>Nody Pulse</string>
   <key>CFBundlePackageType</key><string>APPL</string>

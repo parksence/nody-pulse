@@ -6,7 +6,7 @@ enum Provider: String, Codable, CaseIterable {
     case llamaCpp = "llama.cpp"
     case vllm = "vLLM"
 
-    var label: String { rawValue.uppercased() }
+    var label: String { rawValue }
 }
 
 enum LlmState: String, Codable {
@@ -15,7 +15,14 @@ enum LlmState: String, Codable {
     case idle = "Idle"
     case offline = "Offline"
 
-    var badge: String { rawValue.uppercased() }
+    var label: String {
+        switch self {
+        case .loaded: return "사용 중"
+        case .loading: return "불러오는 중"
+        case .idle: return "대기 중"
+        case .offline: return "꺼짐"
+        }
+    }
 }
 
 // 필드 이름은 원격 에이전트가 보내는 JSON과 같다(snake_case는 디코더가 바꿔 준다).
@@ -37,7 +44,7 @@ struct LoadedModel: Codable, Equatable {
 }
 
 struct LlmSnapshot: Codable, Equatable {
-    var endpointLabel = "LOCAL LLM"
+    var endpointLabel = ""
     var state = LlmState.offline
     var activeModel: String?
     var installed: [InstalledModel] = []
@@ -45,6 +52,8 @@ struct LlmSnapshot: Codable, Equatable {
 
     var vramUsedMb: UInt64 { loaded.reduce(0) { $0 + $1.vramMb } }
     var ollamaOnline: Bool { endpointLabel.contains(Provider.ollama.label) }
+    /// 응답한 서버 이름들. v0.2 에이전트가 붙이던 앞머리는 뺀다.
+    var servers: String { endpointLabel.replacingOccurrences(of: "LOCAL LLM · ", with: "") }
     var title: String? {
         guard let activeModel else { return nil }
         return loaded.count > 1 ? "\(activeModel) +\(loaded.count - 1)" : activeModel

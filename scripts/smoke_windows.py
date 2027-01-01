@@ -33,7 +33,7 @@ user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 WM_SETTEXT, WM_COMMAND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_EXITSIZEMOVE = 0x0C, 0x111, 0x201, 0x20A, 0x232
 TOGGLE_VIS, AUTOSTART, SETTINGS, CHECK_UPDATE, QUIT = 2001, 2008, 2009, 2011, 2099
 IDYES, IDNO = 6, 7
-W, H, TABS, BANNER = 360, 354, 44, 52
+W, H, TABS, BANNER = 360, 352, 44, 52
 MINI = (288, 184)
 
 bin_dir, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])

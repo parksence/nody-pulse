@@ -13,8 +13,25 @@ for f in "$ROOT"/macos/Sources/*.swift; do
 done
 swiftc -target arm64-apple-macos13.0 "${SOURCES[@]}" "$ROOT/macos/Tests/main.swift" -o "$BIN/test"
 
-python3 "$ROOT/scripts/mocks.py" &
+# 업데이트 전후로 쓸 앱 두 개와, 새 버전을 내려 주는 모의 릴리스 서버
+OLD="$BIN/install/NodyPulse.app"
+mkdir -p "$BIN/install" "$BIN/release"
+APP_OUT="$BIN/release/NodyPulse.app" APP_VERSION=9.9.9 "$ROOT/macos/build-macos.sh" >/dev/null
+ditto -c -k --keepParent "$BIN/release/NodyPulse.app" "$BIN/release/NodyPulse-macOS.zip"
+ditto "$BIN/release/NodyPulse.app" "$OLD"
+plutil -replace CFBundleShortVersionString -string 0.0.1 "$OLD/Contents/Info.plist"
+codesign --force --sign - "$OLD" 2>/dev/null
+
+python3 "$ROOT/scripts/mocks.py" "$BIN/release/NodyPulse-macOS.zip" &
 MOCKS=$!
-trap 'kill $MOCKS; rm -rf "$BIN"' EXIT
+trap 'kill $MOCKS; pkill -f "$BIN/install/NodyPulse.app" || true; rm -rf "$BIN"' EXIT
 sleep 1
-"$BIN/test" "$OUT"
+"$BIN/test" "$OUT" "$OLD"
+
+# 테스트 프로그램이 끝나면 바뀐 앱이 스스로 다시 떠야 한다.
+for _ in $(seq 1 50); do
+  pgrep -f "$BIN/install/NodyPulse.app" >/dev/null && { echo "ok   새 버전으로 다시 실행"; exit 0; }
+  sleep 0.2
+done
+echo "FAIL 새 버전으로 다시 실행"
+exit 1

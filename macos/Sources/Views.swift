@@ -1,163 +1,222 @@
 import SwiftUI
 
+/// Windows 위젯과 같은 색. 시스템의 밝은·어두운 모드를 따라 바뀐다.
+enum Palette {
+    static let bg = dynamic(0xF1F3F6, 0x15171B)
+    static let card = dynamic(0xFFFFFF, 0x202329)
+    static let text = dynamic(0x191F28, 0xF3F5F8)
+    static let sub = dynamic(0x4E5866, 0xAEB6C2)
+    static let dim = dynamic(0x616B79, 0x8C95A3)
+    static let fill = dynamic(0xECEFF3, 0x2E323A)
+    static let fillHover = dynamic(0xE0E4EA, 0x3A3F49)
+    static let accent = dynamic(0x1F6FF2, 0x2A6DE0)
+    static let accentHover = dynamic(0x185CCB, 0x3B7DEC)
+    static let accentSoft = dynamic(0xE6F0FF, 0x1B2C4A)
+    static let accentText = dynamic(0x185CCB, 0x86B4FF)
+    static let danger = dynamic(0xD92D3A, 0xFF7A82)
+    static let good = dynamic(0x12A150, 0x35C773)
+    static let wait = dynamic(0xD98300, 0xF2A53A)
+    static let edge = dynamic(0xD5DAE1, 0x343943)
+
+    private static func dynamic(_ light: Int, _ dark: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? rgb(dark) : rgb(light) })
+    }
+
+    private static func rgb(_ v: Int) -> NSColor {
+        let c = { (shift: Int) in CGFloat((v >> shift) & 0xFF) / 255 }
+        return NSColor(srgbRed: c(16), green: c(8), blue: c(0), alpha: 1)
+    }
+}
+
 extension LlmState {
     var color: Color {
         switch self {
-        case .loaded: return Color(red: 0.13, green: 0.77, blue: 0.37)
-        case .loading: return Color(red: 0.22, green: 0.74, blue: 0.97)
-        case .idle: return Color(red: 0.98, green: 0.75, blue: 0.14)
-        case .offline: return Color(red: 0.58, green: 0.64, blue: 0.72)
+        case .loaded: return Palette.good
+        case .loading: return Palette.accent
+        case .idle: return Palette.wait
+        case .offline: return Palette.dim
         }
     }
 }
 
-private let dim = Color.white.opacity(0.6)
 private func gb(_ mb: UInt64) -> Double { Double(mb) / 1024 }
+
+struct WidgetActions {
+    var pin: () -> Void = {}
+    var hide: () -> Void = {}
+    var settings: () -> Void = {}
+    var update: () -> Void = {}
+}
 
 struct WidgetView: View {
     @ObservedObject var store: Store
-    var onPin: () -> Void
-    var onHide: () -> Void
+    var actions = WidgetActions()
 
     private var node: NodeState { store.node }
     private var llm: LlmSnapshot { node.llm }
+    private var sheetOpen: Bool { store.menuOpen && !store.compact }
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 0) {
             header
-            if let remote = store.remote { tabs(remote) }
-            llmCard
-            metrics
-            footer
+            ZStack(alignment: .bottom) {
+                VStack(spacing: 8) {
+                    banner
+                    if let remote = store.remote { tabs(remote) }
+                    llmCard
+                    metrics
+                    if !store.compact { footer }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, store.compact ? 12 : 0)
+                if sheetOpen {
+                    Color.black.opacity(0.4).onTapGesture { store.menuOpen = false }
+                    ModelSheet(store: store)
+                }
+            }
         }
-        .padding(12)
-        .frame(width: store.compact ? 268 : 336)
+        .foregroundColor(Palette.text)
+        .frame(width: store.compact ? 288 : 344)
         .fixedSize(horizontal: false, vertical: true)
-        .background(Color(red: 0.055, green: 0.075, blue: 0.114).opacity(0.72))
-        .background(Glass())
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.12)))
-        .environment(\.colorScheme, .dark)
+        .background(Palette.bg)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Palette.edge))
     }
 
     private var header: some View {
-        HStack(spacing: 6) {
-            Circle().fill(llm.state.color).frame(width: 7, height: 7)
-            Text("Nody Pulse").font(.system(size: 12.5, weight: .bold)).foregroundColor(.white)
+        HStack(spacing: 2) {
+            Text("Nody Pulse").font(.system(size: 14, weight: .semibold))
             Spacer()
-            Button(store.compact ? "Full" : "Mini") {
+            IconButton(symbol: "gearshape", label: "설정", action: actions.settings)
+            IconButton(
+                symbol: store.compact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left",
+                label: store.compact ? "자세히 보기" : "간단히 보기"
+            ) {
                 store.compact.toggle()
                 store.menuOpen = false
-            }.buttonStyle(Pill(active: store.compact))
-            Button("Pin") {
+            }
+            IconButton(symbol: store.pinned ? "pin.fill" : "pin", label: store.pinned ? "항상 위 끄기" : "항상 위에 표시", on: store.pinned) {
                 store.pinned.toggle()
-                onPin()
-            }.buttonStyle(Pill(active: store.pinned))
-            Button("×", action: onHide).buttonStyle(Pill(active: false)).accessibilityLabel("숨기기")
+                actions.pin()
+            }
+            IconButton(symbol: "minus", label: "숨기기", action: actions.hide)
+        }
+        .padding(.leading, 16).padding(.trailing, 10)
+        .frame(height: 48)
+    }
+
+    @ViewBuilder private var banner: some View {
+        switch store.update {
+        case .none: EmptyView()
+        case let .ready(tag): bannerRow("\(tag) 업데이트 준비 완료", "다시 시작")
+        case let .manual(tag): bannerRow("새 버전 \(tag)", "내려받기")
         }
     }
 
-    private func tabs(_ remote: NodeState) -> some View {
-        HStack(spacing: 6) {
-            ForEach([(NodeKind.local, store.local.name), (.remote, remote.name)], id: \.1) { kind, name in
-                Button {
-                    store.active = kind
-                    store.gpuIndex = 0
-                    store.menuOpen = false
-                } label: { Text(name).lineLimit(1).frame(maxWidth: .infinity) }
-                    .buttonStyle(Pill(active: store.active == kind))
-            }
+    private func bannerRow(_ text: String, _ button: String) -> some View {
+        HStack {
+            Text(text).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Palette.accentText).lineLimit(1)
+            Spacer()
+            Button(button, action: actions.update).buttonStyle(Filled(primary: true, height: 30)).fixedSize()
         }
+        .padding(.leading, 14).padding(.trailing, 7).frame(height: 44)
+        .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func tabs(_ remote: NodeState) -> some View {
+        HStack(spacing: 4) {
+            tab(.local, store.local.name, online: nil)
+            tab(.remote, remote.name, online: remote.online)
+        }
+        .padding(3).frame(height: 36)
+        .background(Palette.fill, in: RoundedRectangle(cornerRadius: 11))
+    }
+
+    private func tab(_ kind: NodeKind, _ name: String, online: Bool?) -> some View {
+        let on = store.active == kind
+        return Button {
+            store.active = kind
+            store.gpuIndex = 0
+            store.menuOpen = false
+        } label: {
+            HStack(spacing: 6) {
+                Text(name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                if let online { Circle().fill(online ? Palette.good : Palette.dim).frame(width: 6, height: 6) }
+            }
+            .foregroundColor(on ? Palette.text : Palette.sub)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(on ? Palette.card : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
     private var title: String {
         switch llm.state {
         case .loaded, .loading: return llm.title ?? ""
-        case .idle: return "로드된 모델 없음"
+        case .idle: return "올려 둔 모델 없음"
         case .offline: return node.online ? "실행 중인 LLM 없음" : "장비에 연결되지 않음"
         }
     }
 
-    private var memoryText: String {
-        if llm.vramUsedMb > 0 {
-            if store.active == .remote, let total = node.hw.vramTotalMb {
-                return String(format: "VRAM %.1f / %.1f GB", gb(llm.vramUsedMb), gb(total))
-            }
-            return String(format: "통합 메모리 %.1f GB", gb(llm.vramUsedMb))
+    private var detail: String {
+        guard llm.vramUsedMb > 0 else {
+            if llm.state != .offline { return "설치된 모델 \(llm.installed.count)개" }
+            return node.online ? "Ollama, LM Studio, llama.cpp, vLLM을 찾고 있습니다" : "에이전트 주소와 토큰을 확인해 주세요"
         }
-        return llm.state == .offline ? "Ollama·LM Studio·llama.cpp·vLLM 확인 중" : "설치 모델 \(llm.installed.count)개"
+        var text = String(format: "통합 메모리 %.1fGB", gb(llm.vramUsedMb))
+        if store.active == .remote {
+            text = String(format: "VRAM %.1f", gb(llm.vramUsedMb)) + (node.hw.vramTotalMb.map { String(format: " / %.1fGB", gb($0)) } ?? "GB")
+        }
+        if let ttl = llm.loaded.first?.ttlLabel, ttl.hasPrefix("~") { text += "  ·  \(ttl.dropFirst())까지 유지" }
+        return text
     }
 
     private var llmCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text(llm.endpointLabel).font(.system(size: 10.5, weight: .semibold)).foregroundColor(dim).lineLimit(1)
+        VStack(alignment: .leading, spacing: store.compact ? 4 : 5) {
+            HStack(spacing: 7) {
+                Circle().fill(llm.state.color).frame(width: 8, height: 8)
+                Text(llm.state.label).foregroundColor(Palette.sub)
                 Spacer()
-                Text(llm.state.badge)
-                    .font(.system(size: 10, weight: .bold))
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(llm.state.color.opacity(0.18))
-                    .foregroundColor(llm.state.color)
-                    .clipShape(Capsule())
+                Text(llm.servers).foregroundColor(Palette.dim).lineLimit(1)
             }
-            HStack {
-                Text(title).font(.system(size: 12, weight: .bold, design: .monospaced)).foregroundColor(.white).lineLimit(1)
-                Spacer()
-                if !store.compact {
-                    Button(store.menuOpen ? "닫기 ▴" : "모델 변경 ▾") { store.menuOpen.toggle() }.buttonStyle(Pill(active: true))
-                }
-            }
-            if store.menuOpen && !store.compact { picker }
-            if let notice = node.visibleNotice {
-                Text(notice).font(.system(size: 10.5)).foregroundColor(Color(red: 0.99, green: 0.64, blue: 0.69))
-                    .fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: 11.5))
+            if let notice = node.visibleNotice, store.compact {
+                Text(notice).font(.system(size: 12.5)).foregroundColor(Palette.danger).lineLimit(1)
             } else {
-                HStack {
-                    Text(memoryText)
-                    Spacer()
-                    if llm.state == .loaded { Text(llm.loaded.first?.ttlLabel ?? "") }
-                }
-                .font(.system(size: 10.5)).foregroundColor(dim).lineLimit(1)
+                Text(title).font(.system(size: store.compact ? 14 : 18, weight: .semibold)).lineLimit(1)
             }
             if !store.compact {
-                HStack(spacing: 6) {
-                    if llm.state == .loaded && llm.canUnload {
-                        Button("모델 내리기") { store.unloadAll() }.buttonStyle(Wide(danger: true))
-                    }
-                    if store.active == .local {
-                        Button(llm.ollamaOnline ? "Ollama 중지" : "Ollama 시작") { store.toggleOllama() }.buttonStyle(Wide(danger: false))
-                    }
-                }
+                Text(node.visibleNotice ?? detail)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(node.visibleNotice == nil ? Palette.sub : Palette.danger)
+                    .lineLimit(1)
+                    .help(node.visibleNotice ?? "")
+                buttons.padding(.top, 9)
             }
         }
-        .card()
+        .padding(.horizontal, 16).padding(.vertical, store.compact ? 10 : 15)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private var picker: some View {
-        let rows = llm.installed
-        return ScrollView {
-            VStack(spacing: 4) {
-                if rows.isEmpty {
-                    Text("바꿀 수 있는 설치 모델이 없습니다").font(.system(size: 11)).foregroundColor(dim).padding(6)
-                }
-                ForEach(rows) { m in
-                    let on = llm.isLoaded(m)
-                    Button { store.pick(m) } label: {
-                        HStack {
-                            Text(m.name).font(.system(size: 11, weight: .semibold, design: .monospaced)).lineLimit(1)
-                            Spacer()
-                            Text(on ? "● 활성" : m.sizeText).font(.system(size: 10.5)).foregroundColor(on ? .green : dim)
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8).frame(height: 27)
-                        .background(on ? Color.blue.opacity(0.26) : Color.white.opacity(0.05))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                }
+    @ViewBuilder private var buttons: some View {
+        switch llm.state {
+        case .offline where store.active == .local:
+            Button("Ollama 시작") { store.toggleOllama() }.buttonStyle(Filled(primary: true))
+        case .offline:
+            Button("연결 설정 열기", action: actions.settings).buttonStyle(Filled(primary: false))
+        case .loading:
+            Button("잠시만 기다려 주세요") {}.buttonStyle(Filled(primary: false)).disabled(true).opacity(0.7)
+        case .loaded where llm.canUnload:
+            HStack(spacing: 8) {
+                Button("모델 변경") { store.menuOpen = true }.buttonStyle(Filled(primary: true))
+                Button("내리기") { store.unloadAll() }.buttonStyle(Filled(primary: false)).frame(width: 92)
             }
+        default:
+            Button("모델 선택") { store.menuOpen = true }.buttonStyle(Filled(primary: true))
         }
-        .frame(height: CGFloat(min(max(rows.count, 1), 5)) * 31 - 4)
     }
 
     private var metrics: some View {
@@ -168,66 +227,128 @@ struct WidgetView: View {
                 f(s).map { CGPoint(x: 1 - last.timeIntervalSince(s.at) / NodeState.historySeconds, y: Double(min($0, 100)) / 100) }
             }
         }
-        return HStack(spacing: 7) {
-            Metric(title: "CPU", pct: hw.cpuPct, sub: hw.cpuSub, points: points { $0.cpu }, color: .blue, compact: store.compact)
-            Metric(title: "RAM", pct: hw.ramPct, sub: String(format: "%.1f/%.0fG", gb(hw.ramUsedMb), gb(hw.ramTotalMb)),
-                   points: points { $0.ram }, color: .green, compact: store.compact)
+        return HStack(spacing: 8) {
+            Metric(title: "CPU", pct: hw.cpuPct, sub: hw.cpuSub.replacingOccurrences(of: " cores", with: "코어"),
+                   points: points { $0.cpu }, compact: store.compact)
+            Metric(title: "메모리", pct: hw.ramPct, sub: String(format: "%.1f / %.0fGB", gb(hw.ramUsedMb), gb(hw.ramTotalMb)),
+                   points: points { $0.ram }, compact: store.compact)
             if !hw.gpus.isEmpty {
                 let i = store.gpuIndex % hw.gpus.count
                 let g = hw.gpus[i]
                 Metric(title: hw.gpus.count > 1 ? "GPU \(i + 1)/\(hw.gpus.count)" : "GPU", pct: g.pct, sub: gpuSub(g),
-                       points: points { $0.gpus.indices.contains(i) ? $0.gpus[i] : nil }, color: .purple, compact: store.compact)
+                       points: points { $0.gpus.indices.contains(i) ? $0.gpus[i] : nil }, compact: store.compact)
                     .onTapGesture { store.gpuIndex = (i + 1) % hw.gpus.count }
             }
         }
     }
 
     private func gpuSub(_ g: GpuInfo) -> String {
-        let used = g.vramUsedMb.map { String(format: "%.1fG", gb($0)) }
-        return [g.tempC.map { "\($0)°C" }, used].compactMap { $0 }.joined(separator: " · ")
+        [g.tempC.map { "\($0)°C" }, g.vramUsedMb.map { String(format: "%.1fGB", gb($0)) }].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var footer: some View {
         HStack {
-            Text(String(format: "Self %.1f MB", store.selfMb)).foregroundColor(LlmState.loading.color)
+            Text("v\(appVersion)  ·  위젯 \(Int(store.selfMb.rounded()))MB")
             Spacer()
-            if store.update != nil {
-                Link("새 버전 받기", destination: Version.releases)
-            } else if !node.hw.gpus.isEmpty {
-                Text(node.hw.gpus[store.gpuIndex % node.hw.gpus.count].name).foregroundColor(dim).lineLimit(1)
-            }
+            if !node.hw.gpus.isEmpty { Text(node.hw.gpus[store.gpuIndex % node.hw.gpus.count].name).lineLimit(1) }
         }
-        .font(.system(size: 10, design: .monospaced))
+        .font(.system(size: 11)).foregroundColor(Palette.dim)
+        .padding(.horizontal, 4).frame(height: 30).padding(.top, -4)
     }
 }
 
-struct Metric: View {
+/// 아래에서 올라온 모델 목록. 바깥을 누르면 닫힌다.
+private struct ModelSheet: View {
+    @ObservedObject var store: Store
+
+    var body: some View {
+        let llm = store.node.llm
+        let models = llm.installed
+        let severalServers = Set(models.map(\.provider)).count > 1
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("모델 선택").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("\(models.count)개 설치됨").font(.system(size: 11.5)).foregroundColor(Palette.dim)
+                IconButton(symbol: "xmark", label: "닫기") { store.menuOpen = false }
+            }
+            .padding(.leading, 20).padding(.trailing, 14).frame(height: 50)
+            ScrollView {
+                VStack(spacing: 2) {
+                    if models.isEmpty {
+                        Text("바꿀 수 있는 설치 모델이 없습니다").font(.system(size: 12.5)).foregroundColor(Palette.dim).frame(height: 38)
+                    }
+                    ForEach(models) { m in
+                        ModelRow(model: m, loaded: llm.isLoaded(m), showServer: severalServers) { store.pick(m) }
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+            .frame(height: CGFloat(min(max(models.count, 1), 5)) * 40)
+            .padding(.bottom, 10)
+        }
+        .background(Palette.card)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+private struct ModelRow: View {
+    let model: InstalledModel
+    let loaded: Bool
+    let showServer: Bool
+    let pick: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: pick) {
+            HStack(spacing: 8) {
+                Text(model.name).font(.system(size: 12.5, weight: loaded ? .semibold : .regular)).lineLimit(1)
+                Spacer()
+                if loaded {
+                    Text("사용 중").font(.system(size: 11.5))
+                    Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                } else {
+                    Text(showServer ? "\(model.provider.label)  ·  \(model.sizeText)" : model.sizeText)
+                        .font(.system(size: 11.5)).foregroundColor(Palette.dim).lineLimit(1).fixedSize()
+                }
+            }
+            .foregroundColor(loaded ? Palette.accentText : Palette.text)
+            .padding(.horizontal, 12).frame(height: 38)
+            .background(loaded ? Palette.accentSoft : hover ? Palette.fill : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+    }
+}
+
+private struct Metric: View {
     let title: String
     let pct: Int?
     let sub: String
     let points: [CGPoint]
-    let color: Color
     let compact: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(title).font(.system(size: 10.5, weight: .semibold)).foregroundColor(dim)
-                Spacer()
-                Text(pct.map { "\($0)%" } ?? "N/A").font(.system(size: 12.5, weight: .bold, design: .monospaced)).foregroundColor(.white)
-            }
-            .lineLimit(1)
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 11.5)).foregroundColor(Palette.dim)
+            Text(pct.map { "\($0)%" } ?? "–").font(.system(size: compact ? 14 : 21, weight: .semibold).monospacedDigit())
             if !compact {
-                ZStack {
-                    Graph(points: points, closed: true).fill(color.opacity(0.2))
-                    Graph(points: points, closed: false).stroke(color, lineWidth: 1.4)
+                ZStack(alignment: .bottom) {
+                    Rectangle().fill(Palette.fill).frame(height: 1)
+                    Graph(points: points, closed: true).fill(Palette.accent.opacity(0.14))
+                    Graph(points: points, closed: false).stroke(Palette.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
                 }
-                .frame(height: 32)
-                Text(sub).font(.system(size: 10, design: .monospaced)).foregroundColor(dim).lineLimit(1)
+                .frame(height: 24).padding(.top, 4).padding(.bottom, 3)
+                Text(sub).font(.system(size: 11)).foregroundColor(Palette.dim)
             }
         }
-        .card(padding: 8)
+        .lineLimit(1)
+        .padding(.horizontal, 12).padding(.vertical, compact ? 8 : 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.card, in: RoundedRectangle(cornerRadius: compact ? 12 : 14))
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -250,51 +371,55 @@ struct Graph: Shape {
     }
 }
 
-extension View {
-    func card(padding: CGFloat = 10) -> some View {
-        self.padding(padding)
-            .background(Color.black.opacity(0.32))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.09)))
+private struct IconButton: View {
+    let symbol: String
+    let label: String
+    var on = false
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(on ? Palette.accentText : Palette.sub)
+                .frame(width: 30, height: 30)
+                .background(hover ? Palette.fillHover : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .help(label)
+        .accessibilityLabel(label)
     }
 }
 
-struct Pill: ButtonStyle {
-    let active: Bool
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 10.5, weight: .semibold))
-            .padding(.horizontal, 7).padding(.vertical, 4)
-            .background(active ? Color.blue.opacity(0.28) : Color.white.opacity(configuration.isPressed ? 0.16 : 0.08))
-            .foregroundColor(active ? Color(red: 0.58, green: 0.77, blue: 0.99) : .white)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
-    }
-}
+private struct Filled: ButtonStyle {
+    let primary: Bool
+    var height: CGFloat = 36
 
-struct Wide: ButtonStyle {
-    let danger: Bool
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 11, weight: .semibold))
-            .frame(maxWidth: .infinity).padding(.vertical, 6)
-            .background((danger ? Color.red : .white).opacity(configuration.isPressed ? 0.26 : danger ? 0.18 : 0.08))
-            .foregroundColor(danger ? Color(red: 0.99, green: 0.64, blue: 0.69) : .white)
-            .clipShape(RoundedRectangle(cornerRadius: 7))
-            .contentShape(Rectangle())
-    }
-}
+    func makeBody(configuration: Configuration) -> some View { Surface(configuration: configuration, style: self) }
 
-struct Glass: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let v = NSVisualEffectView()
-        v.material = .hudWindow
-        v.blendingMode = .behindWindow
-        v.state = .active
-        return v
-    }
+    private struct Surface: View {
+        let configuration: Configuration
+        let style: Filled
+        @State private var hover = false
 
-    func updateNSView(_ v: NSVisualEffectView, context: Context) {}
+        var body: some View {
+            let strong = hover || configuration.isPressed
+            configuration.label
+                .font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                .foregroundColor(style.primary ? .white : Palette.text)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity).frame(height: style.height)
+                .background(
+                    style.primary ? (strong ? Palette.accentHover : Palette.accent) : (strong ? Palette.fillHover : Palette.fill),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+                .contentShape(Rectangle())
+                .onHover { hover = $0 }
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -308,36 +433,42 @@ struct SettingsView: View {
     @AppStorage(Key.remoteToken) private var remoteToken = ""
     @AppStorage(Key.swapUnload) private var swap = true
     @AppStorage(Key.checkUpdates) private var updates = true
+    @AppStorage(Key.theme) private var theme = "auto"
     @State private var login = LoginItem.isOn
     @State private var loginError: String?
 
     var body: some View {
         Form {
-            Section("로컬 LLM") {
+            Section("로컬 LLM 서버") {
                 TextField("Ollama", text: $ollama)
                 TextField("LM Studio", text: $lmStudio)
-                SecureField("LM Studio 토큰 (선택)", text: $lmToken)
+                SecureField("LM Studio 토큰", text: $lmToken)
                 TextField("llama.cpp", text: $llama)
                 TextField("vLLM", text: $vllm)
-                Toggle("모델을 바꿀 때 기존 모델을 먼저 내리기", isOn: $swap)
             }
-            Section("원격 에이전트") {
+            Section("원격 장비") {
                 TextField("이름", text: $remoteName)
-                TextField("주소", text: $remoteURL, prompt: Text("http://100.x.y.z:19434"))
-                SecureField("토큰", text: $remoteToken)
+                TextField("에이전트 주소", text: $remoteURL, prompt: Text("http://100.x.y.z:19434"))
+                SecureField("에이전트 토큰", text: $remoteToken)
             }
-            Section("앱") {
+            Section("동작") {
+                Picker("화면 모드", selection: $theme) {
+                    Text("macOS 설정에 맞춤").tag("auto")
+                    Text("밝게").tag("light")
+                    Text("어둡게").tag("dark")
+                }
+                Toggle("모델을 바꿀 때 기존 모델을 먼저 내리기", isOn: $swap)
+                Toggle("새 버전 자동으로 받아 두기", isOn: $updates)
                 Toggle("로그인할 때 함께 실행", isOn: $login)
                     .onChange(of: login) { on in
                         loginError = LoginItem.set(on)
                         if loginError != nil { login = LoginItem.isOn }
                     }
-                if let loginError { Text(loginError).foregroundColor(.red).font(.caption) }
-                Toggle("하루에 한 번 새 버전 확인하기", isOn: $updates)
+                if let loginError { Text(loginError).foregroundColor(Palette.danger).font(.caption) }
             }
             Text("바꾸면 몇 초 안에 바로 반영됩니다.").font(.caption).foregroundColor(.secondary)
         }
         .formStyle(.grouped)
-        .frame(width: 440, height: 560)
+        .frame(width: 460, height: 620)
     }
 }

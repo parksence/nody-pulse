@@ -48,8 +48,7 @@ actor LlmClient {
         guard !online.isEmpty else { return LlmSnapshot() }
         let loaded = online.flatMap(\.1.loaded)
         return LlmSnapshot(
-            // 서버가 셋 이상이면 한 줄에 들어가도록 앞머리를 뺀다.
-            endpointLabel: (online.count > 2 ? "" : "LOCAL LLM · ") + online.map(\.0.label).joined(separator: " + "),
+            endpointLabel: online.map(\.0.label).joined(separator: " · "),
             state: loaded.isEmpty ? .idle : .loaded,
             activeModel: loaded.first?.name,
             installed: online.flatMap(\.1.installed),
@@ -174,15 +173,6 @@ actor LlmClient {
 
     func remotePost(_ path: String, _ body: [String: Any]) async throws {
         try await post(Config.url(Key.remoteURL) + path, body, token: Config.text(Key.remoteToken))
-    }
-
-    /// 릴리스 페이지가 최신 태그 주소로 넘겨 주는 것만 읽는다.
-    func latestTag() async -> String? {
-        var req = URLRequest(url: Version.releases)
-        req.httpMethod = "HEAD"
-        req.setValue("nody-pulse", forHTTPHeaderField: "User-Agent")
-        guard let (_, resp) = try? await quick.data(for: req), let last = resp.url?.lastPathComponent else { return nil }
-        return Version.parse(last) == nil ? nil : last
     }
 
     // MARK: HTTP

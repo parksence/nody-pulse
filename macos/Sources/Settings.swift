@@ -12,6 +12,8 @@ enum Key {
     static let remoteName = "remoteName"
     static let swapUnload = "swapUnload"
     static let checkUpdates = "checkUpdates"
+    static let theme = "theme"
+    static let updateBase = "updateBase"
     static let topLeft = "panelTopLeft"
 }
 
@@ -24,6 +26,7 @@ enum Config {
         Key.remoteName: "Windows PC",
         Key.swapUnload: true,
         Key.checkUpdates: true,
+        Key.theme: "auto",
     ]
 
     static func text(_ key: String) -> String {

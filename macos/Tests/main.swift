@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-let appVersion = "0.2.0"
+let appVersion = "0.3.0"
 enum LoginItem {
     static var isOn: Bool { false }
     static func set(_ on: Bool) -> String? { nil }
@@ -20,16 +20,44 @@ func check(_ ok: Bool, _ what: String) {
     check(cond(), what)
 }
 
-@MainActor func shot(_ store: Store, _ name: String) async {
-    let view = NSHostingView(rootView: WidgetView(store: store, onPin: {}, onHide: {}))
+@MainActor func shot(_ store: Store, _ name: String, dark: Bool = false) async {
+    let view = NSHostingView(rootView: WidgetView(store: store))
     let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
     window.isOpaque = false
     window.backgroundColor = .clear
+    window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     window.contentView = view
     try? await Task.sleep(for: .milliseconds(150))
     let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
     view.cacheDisplay(in: view.bounds, to: rep)
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("\(name).png"))
+}
+
+/// 깨진 파일은 거절하고, 온전한 파일이면 앱 번들을 바꾼다.
+@MainActor func testUpdater() async {
+    let sums = String(repeating: "a", count: 64) + "  NodyPulse-macOS.zip\n"
+    check(Updater.expectedSha256(sums, file: "NodyPulse-macOS.zip") != nil && Updater.expectedSha256(sums, file: "x") == nil, "체크섬 목록 읽기")
+
+    // test-macos.sh가 준비한 앱 사본과 릴리스 서버
+    let app = URL(fileURLWithPath: CommandLine.arguments[2])
+    let version = { NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String }
+    let old = version()!
+    let make = { (port: Int) in Updater(current: app, version: old, base: "http://127.0.0.1:\(port)") }
+
+    do {
+        _ = try await make(39501).check()
+        check(false, "깨진 파일 거절")
+    } catch {
+        check(error.localizedDescription.contains("체크섬"), "깨진 파일 거절")
+    }
+    let same = Updater(current: app, version: "9.9.9", base: "http://127.0.0.1:39500")
+    check((try? await same.check()) == UpdateState.none, "최신이면 받지 않음")
+    let updater = make(39500)
+    check((try? await updater.check()) == .ready("v9.9.9"), "받아서 검증")
+    check(version() == old, "적용 전에는 그대로")
+    do { try updater.install() } catch { check(false, "교체: \(error)") }
+    check(version() == "9.9.9", "앱 교체")
+    updater.relaunchAfterExit()
 }
 
 @MainActor func run() async {
@@ -52,12 +80,16 @@ func check(_ ok: Bool, _ what: String) {
     let names = { store.node.llm.loaded.map(\.name).sorted() }
     let model = { (name: String) in store.node.llm.installed.first { $0.name == name }! }
 
-    await until("세 서버를 함께 찾음") { store.local.llm.endpointLabel == "OLLAMA + LM STUDIO + LLAMA.CPP" }
+    await until("세 서버를 함께 찾음") { store.local.llm.endpointLabel == "Ollama · LM Studio · llama.cpp" }
     check(names() == ["Llama-3.1-8B-Q4_K_M", "qwen2.5-coder:14b"], "동시에 올라간 모델")
     check(store.local.llm.title == "qwen2.5-coder:14b +1", "모델 이름 옆 개수")
     await until("CPU·RAM 측정") { store.local.history.count >= 3 && store.local.hw.ramUsedMb > 0 }
+    await shot(store, "0-loaded")
+    await shot(store, "0-loaded-dark", dark: true)
     store.menuOpen = true
     await shot(store, "1-menu")
+    await shot(store, "1-menu-dark", dark: true)
+    store.menuOpen = false
 
     store.pick(model("slow:8b"))
     check(store.node.llm.state == .loading, "로드 중 표시")
@@ -85,6 +117,7 @@ func check(_ ok: Bool, _ what: String) {
     await until("원격 그래프") { store.node.history.count >= 2 }
     store.node.notice.map { _ in store.remote?.noticeUntil = .distantPast }
     await shot(store, "3-remote")
+    await shot(store, "3-remote-dark", dark: true)
 
     allow = false
     let count = asked
@@ -95,6 +128,10 @@ func check(_ ok: Bool, _ what: String) {
     store.compact = true
     store.local.noticeUntil = .distantPast
     await shot(store, "4-mini")
+    store.compact = false
+    store.update = .ready("v9.9.9")
+    await shot(store, "5-update")
+    await testUpdater()
     print("PASS")
     exit(0)
 }

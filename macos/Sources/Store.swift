@@ -14,13 +14,14 @@ final class Store: ObservableObject {
     @Published var menuOpen = false
     @Published var gpuIndex = 0
     @Published var selfMb = 0.0
-    @Published var update: String?
+    @Published var update = UpdateState.none
 
     var isVisible = true
     var onChange: () -> Void = {}
     /// 메모리가 모자랄 것 같을 때 사용자에게 묻는다. 테스트에서는 바꿔 끼운다.
     var confirm: (InstalledModel, (need: UInt64, free: UInt64)) -> Bool = Store.askUser
 
+    let updater = Updater(current: Bundle.main.bundleURL, version: appVersion, base: Config.text(Key.updateBase))
     private let client = LlmClient()
     private let telemetry = Telemetry()
     /// Apple Silicon에서 GPU가 무리 없이 쓸 수 있는 메모리
@@ -47,9 +48,8 @@ final class Store: ObservableObject {
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             while let self {
-                if Config.flag(Key.checkUpdates), let tag = await self.client.latestTag(),
-                   Version.isNewer(tag, than: appVersion) { self.update = tag }
-                try? await Task.sleep(for: .seconds(24 * 3600))
+                if Config.flag(Key.checkUpdates) { _ = await self.checkUpdate() }
+                try? await Task.sleep(for: .seconds(6 * 3600))
             }
         }
     }
@@ -58,6 +58,20 @@ final class Store: ObservableObject {
         local.record(telemetry.sample())
         selfMb = telemetry.selfMemoryMb()
         onChange()
+    }
+
+    /// 직접 눌러 확인했을 때 보여 줄 결과를 돌려준다.
+    func checkUpdate() async -> String {
+        do {
+            update = try await updater.check()
+        } catch {
+            return error.localizedDescription
+        }
+        switch update {
+        case .none: return "최신 버전(v\(appVersion))을 쓰고 있습니다"
+        case let .ready(tag): return "\(tag) 업데이트가 준비됐습니다. 위젯에서 '다시 시작'을 누르면 적용됩니다"
+        case let .manual(tag): return "\(tag) 버전이 나왔습니다. 이 위치에는 자동으로 설치할 수 없어 직접 내려받아야 합니다"
+        }
     }
 
     func refreshLlm(force: Bool) async {

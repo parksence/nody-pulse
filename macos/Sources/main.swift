@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var topLeft = NSPoint.zero
     private var lastSize = NSSize.zero
     private var shownIcon: LlmState?
+    private var relaunch = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: Config.defaults)
@@ -39,6 +40,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.onChange = { [weak self] in self?.updateStatusItem() }
         store.start()
         panel.orderFront(nil)
+        applyTheme()
+        NotificationCenter.default.addObserver(self, selector: #selector(applyTheme), name: UserDefaults.didChangeNotification, object: nil)
+    }
+
+    @objc private func applyTheme() {
+        let name: NSAppearance.Name? = ["light": .aqua, "dark": .darkAqua][Config.text(Key.theme)]
+        guard NSApp.appearance?.name != name else { return }
+        NSApp.appearance = name.flatMap(NSAppearance.init(named:))
+    }
+
+    // MARK: 업데이트
+
+    @objc private func applyUpdate() {
+        guard case .ready = store.update else { NSWorkspace.shared.open(Version.releases); return }
+        relaunch = true
+        NSApp.terminate(nil)
+    }
+
+    /// 받아 둔 새 버전은 그냥 종료할 때도 바꿔 두어, 다음에 켤 때 바로 쓰게 한다.
+    func applicationWillTerminate(_ notification: Notification) {
+        do { try store.updater.install() } catch {
+            show("업데이트를 적용하지 못해 지금 버전을 그대로 씁니다", error.localizedDescription)
+        }
+        if relaunch { store.updater.relaunchAfterExit() }
+    }
+
+    @objc private func checkUpdate() {
+        Task { show("업데이트", await store.checkUpdate()) }
+    }
+
+    private func show(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     // MARK: 메뉴 막대
@@ -77,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             p.stroke()
             return true
         }
-        img.accessibilityDescription = "LLM \(state.badge)"
+        img.accessibilityDescription = "LLM \(state.label)"
         return img
     }
 
@@ -101,10 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             item.representedObject = value
             m.addItem(item)
         }
-        if let tag = store.update {
-            add("새 버전 \(tag) 받기", #selector(openReleases), to: menu)
-            menu.addItem(.separator())
+        switch store.update {
+        case .none: break
+        case let .ready(tag): add("다시 시작해 \(tag)로 업데이트", #selector(applyUpdate), to: menu)
+        case let .manual(tag): add("새 버전 \(tag) 내려받기", #selector(applyUpdate), to: menu)
         }
+        if store.update != .none { menu.addItem(.separator()) }
         add(panel.isVisible ? "위젯 숨기기" : "위젯 보이기", #selector(togglePanel), to: menu)
         let models = NSMenu()
         let llm = store.node.llm
@@ -115,9 +154,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add("모델 변경", nil, to: menu)
         menu.items.last?.submenu = models
         add("모델 내리기", #selector(unload), to: menu)
+        add(store.local.llm.ollamaOnline ? "Ollama 중지" : "Ollama 시작", #selector(toggleOllama), to: menu)
         menu.addItem(.separator())
         add("로그인할 때 함께 실행", #selector(toggleLogin), to: menu, on: LoginItem.isOn)
         add("설정…", #selector(openSettings), to: menu)
+        add("업데이트 확인", #selector(checkUpdate), to: menu)
         add("종료", #selector(quit), to: menu)
         return menu
     }
@@ -127,14 +168,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func unload() { store.unloadAll() }
-    @objc private func openReleases() { NSWorkspace.shared.open(Version.releases) }
+    @objc private func toggleOllama() { store.toggleOllama() }
     @objc private func quit() { NSApp.terminate(nil) }
 
     @objc private func toggleLogin() {
         guard let message = LoginItem.set(!LoginItem.isOn) else { return }
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.runModal()
+        show("자동 실행", message)
     }
 
     @objc private func openSettings() {
@@ -155,8 +194,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func makePanel() {
         let hosting = NSHostingView(rootView: WidgetView(
             store: store,
-            onPin: { [weak self] in self?.applyPin() },
-            onHide: { [weak self] in self?.togglePanel() }
+            actions: WidgetActions(
+                pin: { [weak self] in self?.applyPin() },
+                hide: { [weak self] in self?.togglePanel() },
+                settings: { [weak self] in self?.openSettings() },
+                update: { [weak self] in self?.applyUpdate() }
+            )
         ))
         panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
@@ -167,6 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.allowsToolTipsWhenApplicationIsInactive = true
         panel.isMovableByWindowBackground = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = hosting
