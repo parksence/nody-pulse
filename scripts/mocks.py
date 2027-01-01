@@ -2,6 +2,7 @@
 
 직접 실행하면 Ollama(21434), LM Studio(21234), llama.cpp(28080), 원격 에이전트(29434)를 함께 띄운다.
 """
+import collections
 import hashlib
 import json
 import os
@@ -18,7 +19,7 @@ class Mock:
     """GET 응답은 `routes()`, POST 처리는 `post()`로 정한다."""
 
     def __init__(self, port):
-        self.calls = []
+        self.calls, self.gets = [], collections.Counter()
         mock = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -38,6 +39,9 @@ class Mock:
             def do_GET(self):
                 if not mock.allowed(self.headers):
                     return self.reply(401, {"error": "에이전트 토큰이 맞지 않습니다"})
+                if self.path == "/_gets":  # 어떤 경로를 몇 번 물었는지
+                    return self.reply(200, mock.gets)
+                mock.gets[self.path] += 1
                 obj = mock.routes().get(self.path)
                 self.reply(200 if obj else 404, obj or {"error": "not found"})
 

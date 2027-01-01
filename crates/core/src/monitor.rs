@@ -29,16 +29,13 @@ impl History {
         }
     }
 
-    /// (x, y)를 0~1로 정규화해 돌려준다. x=1이 가장 최근이다.
-    pub fn points(&self, value: impl Fn(&Sample) -> Option<u8>) -> Vec<(f32, f32)> {
-        let Some(last) = self.samples.back() else { return Vec::new() };
-        self.samples
-            .iter()
-            .filter_map(|s| {
-                let x = 1.0 - (last.at_ms - s.at_ms) as f32 / HISTORY_MS as f32;
-                Some((x, value(s)?.min(100) as f32 / 100.0))
-            })
-            .collect()
+    /// (x, y)를 0~1로 정규화해 차례로 돌려준다. x=1이 가장 최근이다.
+    pub fn points<'a>(&'a self, value: impl Fn(&Sample) -> Option<u8> + 'a) -> impl Iterator<Item = (f32, f32)> + 'a {
+        let last = self.samples.back().map_or(0, |s| s.at_ms);
+        self.samples.iter().filter_map(move |s| {
+            let x = 1.0 - (last - s.at_ms) as f32 / HISTORY_MS as f32;
+            Some((x, value(s)?.min(100) as f32 / 100.0))
+        })
     }
 }
 
@@ -131,10 +128,10 @@ mod tests {
         let mut h = History::default();
         h.push(0, &hw(40, 1));
         h.push(HISTORY_MS / 2, &hw(40, 1));
-        assert_eq!(h.points(|s| Some(s.cpu)), [(0.5, 0.5), (1.0, 0.5)]);
+        assert_eq!(h.points(|s| Some(s.cpu)).collect::<Vec<_>>(), [(0.5, 0.5), (1.0, 0.5)]);
         h.push(HISTORY_MS + 1, &hw(40, 1));
-        assert_eq!(h.points(|s| Some(s.cpu)).len(), 2);
-        assert!(h.points(|s| s.gpus[0]).is_empty());
+        assert_eq!(h.points(|s| Some(s.cpu)).count(), 2);
+        assert!(h.points(|s| s.gpus[0]).next().is_none());
     }
 
     #[test]

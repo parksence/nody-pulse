@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "nody-pulse"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "native-tls",
  "nody-pulse-agent",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "nody-pulse-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "nody-pulse-core",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "nody-pulse-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "nody-pulse-telemetry"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "libloading",

@@ -1,9 +1,10 @@
 // 앱의 Store와 화면을 모의 서버(scripts/mocks.py)에 붙여 확인하고 화면을 PNG로 남긴다.
 // 실행: macos/test-macos.sh [출력 폴더]
 import AppKit
+import Combine
 import SwiftUI
 
-let appVersion = "0.3.0"
+let appVersion = "0.4.0"
 enum LoginItem {
     static var isOn: Bool { false }
     static func set(_ on: Bool) -> String? { nil }
@@ -21,16 +22,72 @@ func check(_ ok: Bool, _ what: String) {
 }
 
 @MainActor func shot(_ store: Store, _ name: String, dark: Bool = false) async {
-    let view = NSHostingView(rootView: WidgetView(store: store))
-    let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
+    await shot(WidgetView(store: store), name, dark: dark)
+}
+
+/// 화면에 띄우지 않아도 쓰고 있는 창처럼 그린다. 그러지 않으면 켜진 스위치가 회색으로 나온다.
+final class ActiveWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+    override var isMainWindow: Bool { true }
+    // 시험 프로그램은 앞에 나서지 않으므로, AppKit이 묻는 "쓰는 중인 모양"도 직접 답한다.
+    @objc(_hasActiveAppearance) func hasActiveAppearance() -> Bool { true }
+    @objc(_hasActiveControls) func hasActiveControls() -> Bool { true }
+    @objc(_hasKeyAppearance) func hasKeyAppearance() -> Bool { true }
+}
+
+@MainActor func shot<V: View>(_ root: V, _ name: String, dark: Bool = false) async {
+    let png = await render(host(root, dark: dark))
+    try! png.write(to: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("\(name).png"))
+}
+
+@MainActor func render(_ window: NSWindow) async -> Data {
+    let view = window.contentView!
+    try? await Task.sleep(for: .milliseconds(150))
+    let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+    view.cacheDisplay(in: view.bounds, to: rep)
+    return rep.representation(using: .png, properties: [:])!
+}
+
+@MainActor func host<V: View>(_ root: V, dark: Bool = false) -> NSWindow {
+    let view = NSHostingView(rootView: root)
+    let window = ActiveWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
     window.isOpaque = false
     window.backgroundColor = .clear
     window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     window.contentView = view
-    try? await Task.sleep(for: .milliseconds(150))
-    let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-    view.cacheDisplay(in: view.bounds, to: rep)
-    try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("\(name).png"))
+    return window
+}
+
+/// 복사 안내는 공유가 켜져 있는 동안만, 그때 쓰던 언어로만 보인다.
+@MainActor func testCopyNotice(_ store: Store, _ domain: inout [String: Any]) async {
+    func set(_ key: String, _ value: Any) {
+        domain[key] = value
+        UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+    }
+    let plain = SettingsView(store: store, page: .devices)
+    let noted = SettingsView(store: store, page: .devices, copyStatus: (true, store.lang.text.copiedLanShort))
+    check(store.isSharing, "공유가 켜진 채로 안내 확인")
+    await shot(noted, "settings-devices-copied")
+    let window = host(noted)
+    let (shown, without) = (await render(window), await render(host(plain)))
+    check(shown != without, "공유 중에는 복사 안내가 보임")
+
+    let language = domain[Key.language]!
+    set(Key.language, "de")
+    store.syncLanguage()
+    let (switched, german) = (await render(window), await render(host(plain)))
+    check(switched == german, "언어를 바꾸면 예전 언어 안내가 사라짐(REG-013)")
+    set(Key.language, language)
+    store.syncLanguage()
+
+    set(Key.share, false)
+    store.isSharing = false
+    let offNoted = SettingsView(store: store, page: .devices, copyStatus: (true, store.lang.text.copiedLanShort))
+    let offEmpty = SettingsView(store: store, page: .devices)
+    let (off, offPlain) = (await render(host(offNoted)), await render(host(offEmpty)))
+    check(off == offPlain, "공유가 꺼져 있으면 복사 안내를 숨김(REG-014)")
+    store.isSharing = true
+    set(Key.share, true)
 }
 
 func testDeviceCodes() {
@@ -76,6 +133,12 @@ func httpStatus(_ url: String, token: String) async -> Int {
     } catch {
         return 0
     }
+}
+
+/// 모의 Ollama가 경로마다 받은 조회 수
+func mockGets() async -> [String: Int] {
+    guard let (data, _) = try? await URLSession.shared.data(from: URL(string: "http://127.0.0.1:21434/_gets")!) else { return [:] }
+    return (try? JSONDecoder().decode([String: Int].self, from: data)) ?? [:]
 }
 
 /// 깨진 파일은 거절하고, 온전한 파일이면 앱 번들을 바꾼다.
@@ -144,6 +207,27 @@ func httpStatus(_ url: String, token: String) async -> Int {
     await shot(store, "1-menu-dark", dark: true)
     store.sheet = .none
 
+    // 숨긴 동안에는 화면을 다시 그리지 않고, 다시 보이면 그사이 기록이 그래프에 이어진다.
+    await store.refreshLlm(force: true)
+    var redraws = 0
+    let watch = store.objectWillChange.sink { redraws += 1 }
+    let samples = store.local.history.count
+    store.isVisible = false
+    try? await Task.sleep(for: .seconds(4))
+    check(redraws == 0, "숨긴 동안 다시 그리지 않음(REG-009)")
+    store.isVisible = true
+    check(redraws == 1 && store.local.history.count > samples, "다시 보이면 기록 이어짐")
+    watch.cancel()
+
+    let asked0 = await mockGets()
+    for _ in 0..<3 { await store.refreshLlm(force: false) }
+    let asked1 = await mockGets()
+    check(asked1["/api/ps", default: 0] >= asked0["/api/ps", default: 0] + 3, "실행 중 모델은 매번 조회")
+    check(asked1["/api/tags"] == asked0["/api/tags"], "설치 목록은 1분 동안 다시 묻지 않음")
+    await store.refreshLlm(force: true)
+    let asked2 = await mockGets()
+    check(asked2["/api/tags", default: 0] > asked1["/api/tags", default: 0], "force면 설치 목록을 새로 받음")
+
     store.pick(model("slow:8b"))
     check(store.node.llm.state == .loading, "로드 중 표시")
     let before = store.local.history.count
@@ -184,8 +268,17 @@ func httpStatus(_ url: String, token: String) async -> Int {
     }
     await until("원격 그래프") { store.node.history.count >= 2 }
     await shot(store, "3-remote")
+    for (page, name) in [(SettingsPage.models, "models"), (.general, "general"), (.devices, "devices")] {
+        await shot(SettingsView(store: store, page: page), "settings-\(name)")
+        await shot(SettingsView(store: store, page: page), "settings-\(name)-dark", dark: true)
+    }
+    await shot(SettingsView(store: store, showAddresses: true), "settings-addresses")
+    await testCopyNotice(store, &domain)
     await shot(store, "3-remote-dark", dark: true)
 
+    if store.isSharing {
+        await until("이 Mac의 공유 서버에도 연결") { store.remotes.first { $0.device.addr == "127.0.0.1:39436" }?.node.online == true }
+    }
     store.sheet = .devices
     await shot(store, "4-device-sheet")
     await shot(store, "4-device-sheet-dark", dark: true)
@@ -210,6 +303,13 @@ func httpStatus(_ url: String, token: String) async -> Int {
         store.syncLanguage()
         await shot(store, file)
     }
+
+    // 장비를 모두 지우면 원격 조회가 멈춰 쉬는 동안 깨어나지 않는다.
+    check(store.remoteTask != nil, "장비가 있으면 원격 조회")
+    domain[Key.devices] = [String]()
+    UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+    store.reloadSettings(force: true)
+    check(store.remotes.isEmpty && store.remoteTask == nil, "장비가 없으면 원격 조회 중지(REG-009)")
     await testUpdater()
     print("PASS")
     exit(0)

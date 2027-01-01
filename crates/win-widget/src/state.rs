@@ -1,7 +1,7 @@
 //! UI 스레드와 작업 스레드가 함께 보는 상태.
 
 use crate::updater::Staged;
-use crate::app::{WM_APP_BALLOON, WM_APP_CONFIG, WM_APP_REFRESH};
+use crate::app::{WM_APP_BALLOON, WM_APP_CONFIG, WM_APP_LLM, WM_APP_REFRESH};
 use nody_pulse_agent::share;
 use nody_pulse_agent::{Options, Server};
 use nody_pulse_core::config::AppConfig;
@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -42,7 +42,8 @@ pub struct Node {
     pub busy: Option<String>,
     /// 연결하지 못한 이유
     pub error: Option<String>,
-    notice: Option<(String, Instant)>,
+    /// 문구, 사라질 시각, 좋은 소식인지
+    notice: Option<(String, Instant, bool)>,
 }
 
 impl Node {
@@ -50,20 +51,26 @@ impl Node {
         Self { snap, history: History::default(), busy: None, error: None, notice: None }
     }
 
-    pub fn set_llm(&mut self, llm: LlmSnapshot) {
-        self.snap.llm = llm;
+    /// 조회한 값을 화면에 보일 값으로 바꾼다. 작업 중인 모델이 있으면 그쪽이 우선이다.
+    fn shown_llm(&self, mut llm: LlmSnapshot) -> LlmSnapshot {
         if let Some(model) = &self.busy {
-            self.snap.llm.state = LlmState::Loading;
-            self.snap.llm.active_model = Some(model.clone());
+            llm.state = LlmState::Loading;
+            llm.active_model = Some(model.clone());
         }
+        llm
+    }
+
+    pub fn set_llm(&mut self, llm: LlmSnapshot) {
+        self.snap.llm = self.shown_llm(llm);
     }
 
     pub fn clear_notice(&mut self) {
         self.notice = None;
     }
 
-    pub fn notice(&self) -> Option<&str> {
-        self.notice.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(t, _)| t.as_str())
+    /// 보여 줄 문구와 좋은 소식인지
+    pub fn notice(&self) -> Option<(&str, bool)> {
+        self.notice.as_ref().filter(|(_, until, _)| Instant::now() < *until).map(|(t, _, ok)| (t.as_str(), *ok))
     }
 }
 
@@ -107,14 +114,19 @@ pub struct AppShared {
     server: Mutex<Option<(Options, Server)>>,
     /// 끝난 뒤 새 버전으로 다시 실행할지
     pub relaunch: AtomicBool,
+    /// 메모리를 비우는 중인지
+    pub cleaning: AtomicBool,
     pub control: LlmControl,
     pub visible: AtomicBool,
     pub session_locked: AtomicBool,
     pub hwnd: AtomicIsize,
+    /// 마지막으로 화면에 알린 트레이 상태
+    tray: Mutex<(LlmState, String)>,
     pub started: Instant,
     wake_hw: Sender<Wake>,
     wake_llm: Sender<Wake>,
-    wake_remote: Sender<Wake>,
+    /// 등록한 장비가 생겨 조회 스레드를 띄운 뒤에만 있다.
+    wake_remote: Mutex<Option<Sender<Wake>>>,
     ask_update: Sender<()>,
 }
 
@@ -124,7 +136,6 @@ impl AppShared {
         config_path: PathBuf,
         wake_hw: Sender<Wake>,
         wake_llm: Sender<Wake>,
-        wake_remote: Sender<Wake>,
         ask_update: Sender<()>,
     ) -> Arc<Self> {
         let lang = Lang::resolve(&config.language, &crate::platform::system_locale());
@@ -142,14 +153,16 @@ impl AppShared {
             staged: Mutex::default(),
             server: Mutex::default(),
             relaunch: AtomicBool::new(false),
+            cleaning: AtomicBool::new(false),
             control: LlmControl::new(),
             visible: AtomicBool::new(true),
             session_locked: AtomicBool::new(false),
             hwnd: AtomicIsize::new(0),
+            tray: Mutex::default(),
             started: Instant::now(),
             wake_hw,
             wake_llm,
-            wake_remote,
+            wake_remote: Mutex::default(),
             ask_update,
         })
     }
@@ -205,7 +218,7 @@ impl AppShared {
         if cfg.share && cfg.share_token.len() < nody_pulse_agent::MIN_TOKEN {
             match share::random_token() {
                 Ok(tok) => cfg.share_token = tok,
-                Err(e) => return self.balloon(t.sec_share_pc, e),
+                Err(e) => return self.balloon(t.share_failed_title, e),
             }
             let _ = cfg.save(&self.config_path);
             *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg.clone());
@@ -260,17 +273,66 @@ impl AppShared {
     pub fn wake(&self, signal: Wake) {
         let _ = self.wake_hw.send(signal);
         let _ = self.wake_llm.send(signal);
-        let _ = self.wake_remote.send(signal);
+        if let Some(tx) = &*self.wake_remote.lock().unwrap_or_else(|e| e.into_inner()) {
+            let _ = tx.send(signal);
+        }
     }
 
+    /// 처음 부를 때만 원격 조회 스레드가 쓸 신호 통로를 만든다.
+    pub fn open_remote_channel(&self) -> Option<Receiver<Wake>> {
+        let mut slot = self.wake_remote.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return None;
+        }
+        let (tx, rx) = channel();
+        *slot = Some(tx);
+        Some(rx)
+    }
+
+    /// 이 PC의 LLM 상태를 바꾼다. 달라진 것이 없으면 잠그지도, 다시 그리지도 않는다.
+    pub fn update_local_llm(&self, llm: LlmSnapshot) {
+        let llm = {
+            let s = self.read();
+            let next = s.local.shown_llm(llm);
+            if next == s.local.snap.llm {
+                return;
+            }
+            next
+        };
+        self.write().local.set_llm(llm);
+        self.repaint();
+        self.post(WM_APP_LLM);
+    }
+
+    /// 화면을 새로 그리게 한다. 숨겨 둔 동안에는 트레이에 보이는 값이 달라졌을 때만 알린다.
     pub fn repaint(&self) {
+        if !self.is_visible() {
+            let next = {
+                let s = self.read();
+                (s.local.snap.llm.state, s.local.snap.tray_tooltip())
+            };
+            let mut last = self.tray.lock().unwrap_or_else(|e| e.into_inner());
+            if *last == next {
+                return;
+            }
+            *last = next;
+        }
         self.post(WM_APP_REFRESH);
     }
 
     /// 위젯 안에 잠시 보이는 오류 문구.
     pub fn notice(&self, which: ActiveNode, text: impl Into<String>) {
+        self.show_notice(which, text.into(), 12, false);
+    }
+
+    /// 잘 끝난 일을 잠깐 알린다.
+    pub fn info(&self, text: impl Into<String>) {
+        self.show_notice(ActiveNode::Local, text.into(), 6, true);
+    }
+
+    fn show_notice(&self, which: ActiveNode, text: String, secs: u64, ok: bool) {
         if let Some(n) = self.write().node_mut(which) {
-            n.notice = Some((text.into(), Instant::now() + Duration::from_secs(12)));
+            n.notice = Some((text, Instant::now() + Duration::from_secs(secs), ok));
         }
         self.repaint();
     }

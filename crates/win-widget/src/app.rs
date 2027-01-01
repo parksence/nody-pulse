@@ -1,7 +1,7 @@
 //! 위젯 창과 메시지 처리.
 
 use crate::platform::{self, Tray};
-use crate::renderer::{window_size, HitAction, PulseRenderer, Sheet, UiFlags, SHEET_ROWS};
+use crate::renderer::{window_size, HitAction, PulseRenderer, Sheet, UiFlags, HEADER_H, SHEET_ROWS};
 use crate::settings;
 use crate::state::{device_id, ActiveNode, AppShared, Update, Wake};
 use crate::{updater, worker};
@@ -27,11 +27,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, UnregisterHotKey, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -42,6 +41,10 @@ pub const WM_APP_REFRESH: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_CONFIG: u32 = WM_APP + 3;
 pub const WM_APP_BALLOON: u32 = WM_APP + 4;
+/// 이 PC의 LLM 상태가 달라졌다. 열려 있는 설정 창이 이 신호로 화면을 맞춘다.
+pub const WM_APP_LLM: u32 = WM_APP + 5;
+/// 시작 작업이 끝난 뒤 한 번만 울려 쓰지 않는 메모리를 돌려준다.
+const TRIM_TIMER: usize = 1;
 const HOTKEY_TOGGLE: i32 = 1;
 
 const CMD_TOGGLE_VIS: usize = 2001;
@@ -56,6 +59,7 @@ const CMD_SETTINGS: usize = 2009;
 const CMD_UPDATE: usize = 2010;
 const CMD_CHECK_UPDATE: usize = 2011;
 const CMD_COPY_CODE: usize = 2012;
+const CMD_CLEAN: usize = 2013;
 const CMD_QUIT: usize = 2099;
 const CMD_MODEL_BASE: usize = 3000;
 
@@ -67,6 +71,8 @@ struct WindowState {
     tray_models: Vec<InstalledModel>,
     taskbar_created: u32,
     scale: f32,
+    /// 목록을 펼치느라 창을 옮겼다면 원래 있던 자리
+    home: Option<(i32, i32)>,
 }
 
 thread_local! {
@@ -110,7 +116,7 @@ unsafe fn acquire_single_instance(wait: bool) -> windows::core::Result<bool> {
     }
 }
 
-fn is_dark(cfg: &AppConfig) -> bool {
+pub fn is_dark(cfg: &AppConfig) -> bool {
     match cfg.theme.as_str() {
         "light" => false,
         "dark" => true,
@@ -144,9 +150,8 @@ pub fn run() -> windows::core::Result<()> {
         let (file, config, config_ok) = ConfigFile::open(config_path.clone());
         let (hw_tx, hw_rx) = mpsc::channel();
         let (llm_tx, llm_rx) = mpsc::channel();
-        let (remote_tx, remote_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
-        let shared = AppShared::new(config, config_path, hw_tx, llm_tx, remote_tx, update_tx);
+        let shared = AppShared::new(config, config_path, hw_tx, llm_tx, update_tx);
         let config = shared.config();
 
         let hinstance = GetModuleHandleW(None)?;
@@ -199,6 +204,7 @@ pub fn run() -> windows::core::Result<()> {
             tray_models: Vec::new(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             scale,
+            home: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(state));
         shared.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -213,12 +219,12 @@ pub fn run() -> windows::core::Result<()> {
 
         shared.wake(Wake::Now);
         shared.sync_server();
-        let [a, b, c, d] = std::array::from_fn(|_| Arc::clone(&shared));
+        let [a, b, c] = std::array::from_fn(|_| Arc::clone(&shared));
         let workers = [
             std::thread::spawn(move || worker::hardware_loop(a, hw_rx, file)),
             std::thread::spawn(move || worker::llm_loop(b, llm_rx)),
         ];
-        std::thread::spawn(move || worker::remote_loop(d, remote_rx));
+        worker::start_remotes(&shared);
         std::thread::spawn(move || updater::run(c, update_rx));
         let lang = shared.lang();
         let t = lang.text();
@@ -233,10 +239,11 @@ pub fn run() -> windows::core::Result<()> {
         }
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetTimer(hwnd, TRIM_TIMER, 3000, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
-            if settings::handle_dialog_key(&msg) {
+            if settings::handle_message(&msg) {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -263,7 +270,7 @@ pub fn run() -> windows::core::Result<()> {
     }
 }
 
-unsafe fn set_dwm(hwnd: HWND, attr: i32, value: i32) {
+pub unsafe fn set_dwm(hwnd: HWND, attr: i32, value: i32) {
     let attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(attr);
     let _ = DwmSetWindowAttribute(hwnd, attr, &value as *const _ as *const _, size_of::<i32>() as u32);
 }
@@ -283,27 +290,38 @@ fn z_order(pinned: bool) -> HWND {
 }
 
 fn resize_widget(hwnd: HWND) {
-    let Some((w, h, pinned)) = with_app(|st| {
-        let (w, h) = {
-            let s = st.shared.read();
-            window_size(st.flags.compact, !s.remotes.is_empty(), s.update != Update::None)
-        };
+    let Some((w, h, sheet_open)) = with_app(|st| {
+        let (w, h) = window_size(&st.flags, &st.shared.read());
         let px = |v: f32| (v * st.scale).round() as i32;
-        (px(w), px(h), st.flags.pinned)
+        (px(w), px(h), st.flags.sheet != Sheet::None)
     }) else {
         return;
     };
     unsafe {
-        // 커지면서 화면 밖으로 나가는 만큼만 안쪽으로 당긴다. 크기가 그대로면 사용자가 둔 자리를 지킨다.
+        // 커지면서 화면 밖으로 나가는 만큼만 안쪽으로 당기고, 목록을 닫으면 원래 자리로 돌려놓는다.
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
+        if (r.right - r.left, r.bottom - r.top) == (w, h) {
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
         let grew = w > r.right - r.left || h > r.bottom - r.top;
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if grew && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            let at = (r.left, r.top);
             r.left = r.left.min(mi.rcWork.right - w).max(mi.rcWork.left);
             r.top = r.top.min(mi.rcWork.bottom - h).max(mi.rcWork.top);
+            if sheet_open && at != (r.left, r.top) {
+                with_app(|st| st.home.get_or_insert(at).to_owned());
+            }
         }
-        let _ = SetWindowPos(hwnd, z_order(pinned), r.left, r.top, w, h, SWP_NOACTIVATE);
+        if !sheet_open {
+            if let Some((x, y)) = with_app(|st| st.home.take()).flatten() {
+                (r.left, r.top) = (x, y);
+            }
+        }
+        // 앞뒤 순서까지 바꾸면 열어 둔 설정 창을 덮는다.
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -326,7 +344,7 @@ fn toggle_visibility(hwnd: HWND) {
             shared.visible.store(false, Ordering::Relaxed);
             let _ = ShowWindow(hwnd, SW_HIDE);
             // 숨길 때 당장 쓰지 않는 메모리 페이지를 OS에 돌려준다.
-            let _ = EmptyWorkingSet(GetCurrentProcess());
+            platform::trim_self();
         } else {
             shared.visible.store(true, Ordering::Relaxed);
             let _ = SetWindowPos(hwnd, z_order(pinned), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -390,7 +408,14 @@ fn apply_action(hwnd: HWND, action: HitAction) {
             f.compact = !f.compact;
             f.sheet = Sheet::None;
         }),
-        HitAction::TogglePin => flags(|f| f.pinned = !f.pinned),
+        HitAction::TogglePin => {
+            flags(|f| f.pinned = !f.pinned);
+            if let Some(pinned) = with_app(|st| st.flags.pinned) {
+                unsafe {
+                    let _ = SetWindowPos(hwnd, z_order(pinned), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
         HitAction::NextGpu => flags(|f| f.gpu_index += 1),
         HitAction::SelectNode(n) => {
             with_app(|st| {
@@ -401,14 +426,26 @@ fn apply_action(hwnd: HWND, action: HitAction) {
             resize_widget(hwnd);
         }
         HitAction::CloseSheet => flags(|f| f.sheet = Sheet::None),
-        HitAction::OpenModels => flags(|f| (f.sheet, f.sheet_offset) = (Sheet::Models, 0)),
+        HitAction::OpenModels => {
+            flags(|f| (f.sheet, f.sheet_offset, f.compact) = (Sheet::Models, 0, false));
+            // 설치 목록은 1분 동안 다시 묻지 않으므로, 펼칠 때 새로 받은 모델까지 확인한다.
+            if let Some(shared) = shared() {
+                shared.wake(Wake::Now);
+            }
+        }
         // 간단히 보기에는 목록을 펼칠 자리가 없어 자세히 보기로 바꾼다.
         HitAction::OpenDevices => flags(|f| (f.sheet, f.sheet_offset, f.compact) = (Sheet::Devices, 0, false)),
         HitAction::PickModel(model) => {
             flags(|f| f.sheet = Sheet::None);
             pick_model(hwnd, model);
         }
+        HitAction::CleanMemory => {
+            if let Some(shared) = shared() {
+                worker::clean_memory(&shared);
+            }
+        }
         HitAction::UnloadModel => {
+            flags(|f| f.sheet = Sheet::None);
             if let Some((shared, which)) = with_app(|st| (Arc::clone(&st.shared), st.flags.active_node)) {
                 worker::unload_models(&shared, which);
             }
@@ -471,6 +508,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     }
     item(MF_STRING, CMD_UNLOAD_LLM, t.unload_model);
     item(MF_STRING, CMD_TOGGLE_OLLAMA, t.toggle_ollama);
+    item(MF_STRING, CMD_CLEAN, t.clean_memory);
     line();
     item(checked(platform::autostart_enabled()), CMD_AUTOSTART, t.autostart_win);
     if sharing {
@@ -497,6 +535,7 @@ fn run_command(hwnd: HWND, id: usize) {
         CMD_TOGGLE_LOCK => apply_action(hwnd, HitAction::ToggleLock),
         CMD_UNLOAD_LLM => apply_action(hwnd, HitAction::UnloadModel),
         CMD_TOGGLE_OLLAMA => apply_action(hwnd, HitAction::ToggleOllama),
+        CMD_CLEAN => apply_action(hwnd, HitAction::CleanMemory),
         CMD_UPDATE => {
             let Some(s) = shared() else { return };
             if s.staged().is_some() {
@@ -524,6 +563,7 @@ fn run_command(hwnd: HWND, id: usize) {
                     s.balloon(s.lang().text().autostart_title, e);
                 }
             }
+            settings::refresh_autostart();
         }
         CMD_SETTINGS => {
             if let Some(s) = shared() {
@@ -583,6 +623,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             apply_theme(hwnd);
             resize_widget(hwnd);
+            if let Some(shared) = shared() {
+                worker::start_remotes(&shared);
+            }
+            settings::refresh();
+        }
+        WM_APP_LLM => settings::refresh(),
+        WM_TIMER if wparam.0 == TRIM_TIMER => {
+            let _ = KillTimer(hwnd, TRIM_TIMER);
+            platform::trim_self();
         }
         WM_SETTINGCHANGE => apply_theme(hwnd),
         WM_APP_REFRESH => {
@@ -594,7 +643,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Some((state, tip, visible)) = info {
                 with_app(|st| st.tray.update(state, &tip));
                 if visible {
-                    let _ = InvalidateRect(hwnd, None, false);
+                    // 펼친 목록의 줄 수가 바뀌었으면 창 높이도 맞춘다.
+                    resize_widget(hwnd);
                 }
             }
         }
@@ -649,7 +699,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             match hit {
                 Some((y, HitAction::DragHeader)) if msg == WM_LBUTTONDBLCLK => {
-                    if y <= 48.0 {
+                    if y <= HEADER_H {
                         apply_action(hwnd, HitAction::ToggleCompact);
                     }
                 }
@@ -659,6 +709,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_NCLBUTTONDBLCLK => {}
         WM_EXITSIZEMOVE => {
+            with_app(|st| st.home = None);
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {
                 WindowPos { x: r.left, y: r.top }.save(&WindowPos::default_path());

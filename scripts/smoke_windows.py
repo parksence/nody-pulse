@@ -21,13 +21,15 @@ from PIL import ImageGrab
 import mocks
 
 user32 = ctypes.windll.user32
-for name in ("FindWindowW", "GetDlgItem"):
+for name in ("FindWindowW", "GetDlgItem", "GetWindow"):
     getattr(user32, name).restype = wintypes.HWND
 user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -35,8 +37,12 @@ user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 WM_SETTEXT, WM_COMMAND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_EXITSIZEMOVE = 0x0C, 0x111, 0x201, 0x20A, 0x232
 TOGGLE_VIS, AUTOSTART, SETTINGS, CHECK_UPDATE, QUIT = 2001, 2008, 2009, 2011, 2099
 IDYES, IDNO = 6, 7
-W, H, TABS, BANNER = 360, 352, 44, 52
-MINI = (288, 184)
+HEADER = 46
+W, H, TABS, BANNER = 368, 240, 46, 54
+MINI = (296, 146)
+SHEET = HEADER + 10 + 52 + 6 + 6  # 머리말, 여백, 목록 제목, 목록 위아래 여백
+ROW = 42
+FOOT = 48  # 내리기 버튼 줄
 
 bin_dir, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
@@ -106,18 +112,23 @@ def shot(name, h=None):
     ImageGrab.grab(rect(h)).save(out / f"{name}.png")
 
 
-def open_menu(top=48):
-    click(100, top + 116)
+def open_menu(pause=0.25):
+    """맨 아래 모델 줄을 누른다."""
+    click(100, size()[1] - 37, pause)
 
 
-def row(i, rows=5):
-    """시트는 창 아래쪽에 붙으므로 위치도 아래에서부터 잰다."""
-    return 100, size()[1] - 10 - 40 * rows + 40 * i + 19
+def sheet_height(rows=5, foot=True):
+    return SHEET + ROW * rows + (FOOT if foot else 0)
+
+
+def row(i, rows=5, foot=True, base=H):
+    """목록은 창 아래쪽에 붙고, 창은 목록 높이만큼 늘어난다."""
+    return 100, max(sheet_height(rows, foot), base) - 6 - (FOOT if foot else 0) - ROW * rows + ROW * i + ROW // 2
 
 
 def header_button(i):
     """오른쪽부터 숨기기, 항상 위, 간단히 보기, 설정."""
-    click(size()[0] - 25 - 32 * i, 24)
+    click(size()[0] - 24 - 32 * i, HEADER // 2)
 
 
 def edit_config(**values):
@@ -141,6 +152,28 @@ def finish():
     print("ok: 정상 종료", flush=True)
 
 
+# --- 띄워 둔 채 쓰는 자원 ---
+def cpu_ms():
+    t = [wintypes.FILETIME() for _ in range(4)]
+    handle = wintypes.HANDLE(int(proc._handle))
+    assert ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, t)), "GetProcessTimes 실패"
+    return sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in t[2:]) / 1e4
+
+
+class MemoryCounters(ctypes.Structure):
+    """PROCESS_MEMORY_COUNTERS_EX"""
+    _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [(n, ctypes.c_size_t) for n in (
+        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage", "PrivateUsage")]
+
+
+def memory_text():
+    m = MemoryCounters(cb=ctypes.sizeof(MemoryCounters))
+    handle = wintypes.HANDLE(int(proc._handle))
+    assert ctypes.windll.kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(m), m.cb), "GetProcessMemoryInfo 실패"
+    return f"Working Set {m.WorkingSetSize / 2**20:.1f} MB, Private {m.PrivateUsage / 2**20:.1f} MB"
+
+
 # CI 가상 머신이 띄워 둔 시스템 안내 창이 반투명한 위젯 뒤로 비치지 않게 닫는다.
 while popup := user32.FindWindowW("#32770", "System Properties"):
     user32.SendMessageW(popup, 0x0010, 0, 0)
@@ -151,17 +184,25 @@ start()
 wait("기본 크기", lambda: size() == (W, H))
 wait("기본 설정 파일 생성", lambda: config.exists() and "ollama_url" in config.read_text("utf-8"))
 time.sleep(4)
+print(f"시작 직후 메모리: {memory_text()}", flush=True)
 shot("0-en-auto")  # 영어 Windows CI에서 auto가 영어로 뜨는지 확인한다.
 edit_config(language='"ko"')
 time.sleep(5)  # 그래프가 그려질 만큼 기록을 쌓는다.
 shot("1-loaded")
 open_menu()
+wait("목록만큼 창이 늘어남", lambda: size() == (W, sheet_height()))
 shot("2-menu")
 wheel_down(20)
 shot("3-menu-scrolled")
 click(*row(2))  # 8개 중 끝의 5개가 보이므로 셋째 줄은 phi4:14b
 wait("스크롤한 목록에서 교체", lambda: ollama.calls == [["unload", "qwen2.5-coder:14b"], ["load", "phi4:14b"]])
+wait("목록을 닫으면 원래 크기", lambda: size() == (W, H))
 time.sleep(1)
+
+# --- 메모리 정리: 메모리 칸 오른쪽 위 버튼 ---
+click(213, HEADER + 19)
+time.sleep(2.5)
+shot("3-memory-cleaned")
 
 # --- 실패 이유 안내 ---
 open_menu()
@@ -172,8 +213,8 @@ shot("4-load-failed")
 # --- 로드가 6초 걸리는 동안에도 다른 일이 멈추지 않는지: 설정 파일을 고쳐 배율을 바꾼다 ---
 # 화면을 다시 그릴 틈 없이 입력이 몰려도 스크롤한 뒤의 목록에서 골라야 한다.
 time.sleep(1)
-target = row(4)
-click(100, 164, pause=0)
+target = row(4, foot=False)  # 앞의 실패로 올라간 모델이 없어 내리기 줄이 없다.
+open_menu(pause=0)
 wheel_down(20, pause=0)
 click(*target)
 wait("연달아 입력해도 스크롤한 모델 요청", lambda: ["load", "slow:8b"] in ollama.calls)
@@ -236,45 +277,160 @@ wait("설정 창", lambda: user32.FindWindowW("NodyPulseSettings", None))
 dlg = user32.FindWindowW("NodyPulseSettings", None)
 time.sleep(0.5)
 
-ID_CODE, ID_ADD = 150, 310
+NAV, BACK, SWAP, ADDRESSES, THEME, SIZE, ALERTS, TEMP_UP = 10, 20, 30, 31, 40, 50, 70, 72
+SHARE, COPY, OLLAMA_FIELD, CODE, ADD, REMOVE = 80, 81, 100, 150, 310, 400
 code_test_pc = f"nodypulse://{mocks.AGENT_TOKEN}@127.0.0.1:39434/Test%20PC"
 code_gpu = f"nodypulse://{mocks.AGENT_TOKEN}@127.0.0.1:29434/GPU%20Server"
 code_offline = f"nodypulse://{mocks.AGENT_TOKEN}@127.0.0.1:29439/Offline%20Mac"
 
-user32.SendMessageW(user32.GetDlgItem(dlg, ID_CODE), WM_SETTEXT, 0, ctypes.c_wchar_p("127.0.0.1:39434"))
-shot("8-settings", dlg)
-command(1, dlg)
-wait("잘못된 연결 코드 안내", lambda: user32.FindWindowW("#32770", "설정을 확인해 주세요"))
-command(2, user32.FindWindowW("#32770", "설정을 확인해 주세요"))
-time.sleep(0.3)
-user32.SendMessageW(user32.GetDlgItem(dlg, ID_CODE), WM_SETTEXT, 0, ctypes.c_wchar_p(code_test_pc))
-command(ID_ADD, dlg)
-time.sleep(0.3)
-command(1, dlg)
+
+def saved(key):
+    return tomllib.loads(config.read_text("utf-8")).get(key)
+
+
+def contrast(a, b):
+    def lum(c):
+        return sum(k * (v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4)
+                   for k, v in zip((0.2126, 0.7152, 0.0722), (x / 255 for x in c)))
+    a, b = sorted((lum(a), lum(b)), reverse=True)
+    return (a + 0.05) / (b + 0.05)
+
+
+def hint_contrast():
+    """연결 코드 칸에서 바탕과 가장 뚜렷하게 다른 점의 명도 대비. 글자 획의 가장 진한 곳이다."""
+    time.sleep(0.4)
+    colors = ImageGrab.grab(rect(user32.GetDlgItem(dlg, CODE))).convert("RGB").getcolors(1 << 20)
+    back = max(colors)[1]
+    return max(contrast(c, back) for _, c in colors)
+
+
+def has_callout(color):
+    """설정 창의 오른쪽 영역에 파란 안내 상자가 있는지. 왼쪽 메뉴도 같은 색을 쓴다."""
+    time.sleep(0.4)
+    l, t, r, b = rect(dlg)
+    colors = ImageGrab.grab((l + 200, t, r, b)).convert("RGB").getcolors(1 << 20)
+    return any(n > 1000 and c == color for n, c in colors)
+
+
+def title(h):
+    buf = ctypes.create_unicode_buffer(128)
+    user32.GetWindowTextW(h, buf, 128)
+    return buf.value
+
+
+def press(cid):
+    """버튼이 나타나기를 기다렸다가 실제 클릭과 같은 신호(BM_CLICK)를 보낸다."""
+    wait(f"설정 버튼 {cid}", lambda: user32.GetDlgItem(dlg, cid))
+    user32.PostMessageW(user32.GetDlgItem(dlg, cid), 0x00F5, 0, 0)
+    time.sleep(0.3)
+
+
+def type_in(cid, text):
+    user32.SendMessageW(user32.GetDlgItem(dlg, cid), WM_SETTEXT, 0, ctypes.c_wchar_p(text))
+
+
+shot("8-settings-models", dlg)
+
+
+def above(a, b):
+    """창 a가 b보다 앞에 있는지."""
+    while b := user32.GetWindow(b, 3):  # GW_HWNDPREV
+        if b == a:
+            return True
+    return False
+
+
+before = cpu_ms()
+time.sleep(5)  # 위젯이 몇 번 갱신될 시간
+print(f"설정 창을 연 채 5초간 CPU 시간: {cpu_ms() - before:.0f} ms, {memory_text()}", flush=True)
+assert above(dlg, hwnd), "위젯이 설정 창을 덮었다"
+press(SWAP)
+wait("스위치가 바로 저장됨", lambda: saved("auto_swap_unload") is False)
+press(SWAP)
+press(ADDRESSES)
+type_in(OLLAMA_FIELD, "localhost:11434")
+user32.SendMessageW(dlg, WM_COMMAND, 0x0200 << 16 | OLLAMA_FIELD, None)  # 입력칸을 벗어남
+shot("8-settings-addresses", dlg)
+assert saved("ollama_url") == "http://127.0.0.1:11434", "잘못된 주소를 저장했다"
+type_in(OLLAMA_FIELD, "http://127.0.0.1:11434/")
+press(BACK)
+press(NAV + 1)
+press(SIZE + 3)
+wait("크기 150%가 바로 반영됨", lambda: size() == (W * 1.5, H * 1.5))
+shot("8-settings-general", dlg)
+press(SIZE)
+wait("크기 자동", lambda: size() == (W, H))
+press(THEME + 2)
+time.sleep(0.5)
+shot("8-settings-general-dark", dlg)
+press(THEME)
+press(NAV + 2)
+press(TEMP_UP)
+wait("알림 기준 변경", lambda: saved("gpu_temp_alert_c") == 90)
+shot("8-settings-alerts", dlg)
+press(ALERTS)
+wait("알림 끄기", lambda: saved("alerts") is False and not user32.GetDlgItem(dlg, TEMP_UP))
+press(ALERTS)
+
+press(NAV + 3)
+type_in(CODE, "127.0.0.1:39434")
+press(ADD)
+assert not saved("devices"), "잘못된 연결 코드를 저장했다"
+shot("8-settings-devices-error", dlg)
+type_in(CODE, code_test_pc)
+press(ADD)
+wait("장비 등록", lambda: saved("devices") == [code_test_pc])
+press(SHARE)
+wait("공유를 켜면 복사 버튼이 나옴", lambda: user32.GetDlgItem(dlg, COPY))
+shot("8-settings-devices", dlg)
+assert has_callout((0xEB, 0xF3, 0xFF)), "복사 안내가 보이지 않는다"
+light = hint_contrast()
+# 설정 창은 주기적으로 깨어나지 않으므로, 밖에서 바꾼 설정이 신호만으로 반영되는지 본다.
+edit_config(language='"de"', theme='"dark"')
+wait("열린 설정 창에 언어 변경 반영", lambda: "Einstellungen" in title(dlg))
+shot("8-settings-devices-de-dark", dlg)
+assert not has_callout((0x17, 0x2B, 0x4D)), "언어를 바꿨는데 예전 언어 안내가 남았다"
+dark = hint_contrast()
+print(f"입력칸 안내 글자 대비: 밝게 {light:.1f}, 어둡게 {dark:.1f}", flush=True)
+assert min(light, dark) >= 4, "입력칸 안내 글자가 흐리다"
+type_in(CODE, "n")
+shot("8-settings-devices-typed", dlg)
+type_in(CODE, "")
+assert hint_contrast() >= 4, "칸을 비웠는데 안내 글자가 돌아오지 않았다"
+edit_config(language='"ko"', theme='"auto"')
+wait("언어 복귀", lambda: "설정" in title(dlg))
+press(SHARE)
+press(REMOVE)
+wait("장비 삭제", lambda: saved("devices") == [])
+wait("탭 사라짐", lambda: size() == (W, H))
+type_in(CODE, code_test_pc)
+press(ADD)
+command(2, dlg)
+wait("설정 창 닫기", lambda: not user32.FindWindowW("NodyPulseSettings", None))
+print(f"설정 창을 닫은 뒤 메모리: {memory_text()}", flush=True)
+assert saved("ui_scale") == 0 and saved("auto_swap_unload") is True
 wait("원격 탭 표시", lambda: size() == (W, H + TABS))
-saved = tomllib.loads(config.read_text("utf-8"))
-assert saved["devices"] == [code_test_pc] and saved["ui_scale"] == 0, saved
-click(265, 66)
+click(265, HEADER + 18)
 time.sleep(3)
 shot("9-remote-agent")
-open_menu(48 + TABS)
-click(*row(1))
+open_menu()
+click(*row(1, foot=False))
 wait("원격 장비의 모델 로드", lambda: agent_ollama.calls == [["load", "deepseek-r1:8b"]])
 
 # --- 장비 4대(목록 시트 전환), GPU 두 개, VRAM 부족 확인 ---
 edit_config(devices=f'["{code_test_pc}", "{code_gpu}", "{code_offline}"]')
 time.sleep(4)
-click(180, 48 + 18)  # 4대 이상이면 탭 대신 장비 선택 막대가 뜬다.
+click(180, HEADER + 18)  # 4대 이상이면 탭 대신 장비 선택 막대가 뜬다.
 shot("10-device-sheet")
-click(*row(2, rows=4))  # 0: 이 PC, 1: Test PC, 2: GPU Server, 3: Offline Mac
+click(*row(2, rows=4, foot=False))  # 0: 이 PC, 1: Test PC, 2: GPU Server, 3: Offline Mac
 time.sleep(8)
 shot("11-multi-gpu")
-click(300, 48 + TABS + 150 + 8 + 50)
+click(300, HEADER + TABS + 50)
 shot("12-second-gpu")
 WARN = "VRAM이 부족할 수 있습니다"
 for answer, expected in ((IDNO, []), (IDYES, [["/llm/load", "qwen3:32b"]])):
-    open_menu(48 + TABS)
-    click(*row(1, rows=2))
+    open_menu()
+    click(*row(1, rows=2, base=H + TABS))
     wait("VRAM 부족 경고", lambda: user32.FindWindowW("#32770", WARN))
     if answer == IDNO:
         shot("13-vram-warning", user32.FindWindowW("#32770", WARN))
@@ -305,20 +461,12 @@ assert fetch_share("wrong-token")[0] == 401, "틀린 토큰을 막아야 한다"
 print("ok: 내장 공유 서버 인증 확인", flush=True)
 
 
-# --- 띄워 둔 채 쓰는 자원 ---
-def cpu_ms():
-    t = [wintypes.FILETIME() for _ in range(4)]
-    handle = wintypes.HANDLE(int(proc._handle))
-    assert ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, t)), "GetProcessTimes 실패"
-    return sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in t[2:]) / 1e4
-
-
 edit_config(devices="[]", share="false")
 wait("원격 해제", lambda: size() == (W, H))
 wait("공유 서버 종료", lambda: fetch_share(share_token)[0] == 0)
 before = cpu_ms()
 time.sleep(20)
-print(f"20초간 CPU 시간: {cpu_ms() - before:.0f} ms", flush=True)
+print(f"20초간 CPU 시간: {cpu_ms() - before:.0f} ms, {memory_text()}", flush=True)
 shot("14-final")
 agent.kill()
 
@@ -334,7 +482,7 @@ time.sleep(3)
 shot("15-dark")
 open_menu()
 shot("16-dark-menu")
-click(100, 60)  # 시트 바깥
+click(100, HEADER + 5)  # 시트 바깥
 edit_config(theme='"light"')
 
 # --- 업데이트: 깨진 파일은 거절하고, 온전한 파일은 받아서 다시 시작하면 바뀐다 ---
@@ -350,7 +498,7 @@ wait("업데이트 안내", lambda: size() == (W, H + BANNER))
 assert pending.read_bytes() == new_exe
 shot("17-update-ready")
 first = proc
-click(W - 50, 48 + 22)
+click(W - 50, HEADER + 22)
 first.wait(10)
 assert first.returncode == 0, f"비정상 종료 코드 {first.returncode:#x}"
 proc = None

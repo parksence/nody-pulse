@@ -3,11 +3,15 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod draw;
+#[cfg(windows)]
 mod platform;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod settings_scene;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]

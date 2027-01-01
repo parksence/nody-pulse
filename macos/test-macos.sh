@@ -23,6 +23,11 @@ if [ ! -x "$AGENT" ] && command -v cargo >/dev/null 2>&1; then
   AGENT="$TARGET_DIR/debug/nody-pulse-agent"
 fi
 
+if [ ! -x "$AGENT" ]; then
+  echo "공유 기능을 시험할 nody-pulse-agent가 없습니다. cargo를 설치하거나 AGENT_BIN 또는 CARGO_TARGET_DIR을 지정하세요." >&2
+  exit 1
+fi
+
 # 업데이트 전후로 쓸 앱 두 개와, 새 버전을 내려 주는 모의 릴리스 서버
 OLD="$BIN/install/NodyPulse.app"
 mkdir -p "$BIN/install" "$BIN/release"

@@ -29,13 +29,21 @@ final class Store: ObservableObject {
     @Published var pinned = true
     @Published var sheet = SheetKind.none
     @Published var gpuIndex = 0
-    @Published var selfMb = 0.0
     @Published var update = UpdateState.none
     @Published var isSharing = false
     @Published var shareError: String?
     @Published var lang = Lang.resolve(Config.text(Key.language))
 
-    var isVisible = true
+    /// 위젯을 숨긴 동안에는 화면 상태를 건드리지 않고, 다시 보일 때 밀린 기록을 한꺼번에 넣는다.
+    var isVisible = true {
+        didSet { if isVisible { flushHiddenSamples() } }
+    }
+    private var hiddenSamples: [(hw: HwSnapshot, at: Date)] = []
+    /// 메뉴 막대에 보이는 값
+    var latestHw: HwSnapshot { hiddenSamples.last?.hw ?? local.hw }
+    private var announced: (cpu: Int, llm: LlmState)?
+    /// 등록한 장비가 있는 동안에만 돈다.
+    private(set) var remoteTask: Task<Void, Never>?
     var onChange: () -> Void = {}
     /// 메모리가 모자랄 것 같을 때 사용자에게 묻는다. 테스트에서는 바꿔 끼운다.
     lazy var confirm: (InstalledModel, (need: UInt64, free: UInt64)) -> Bool = { [weak self] m, s in
@@ -84,19 +92,27 @@ final class Store: ObservableObject {
             }
         }
         Task { [weak self] in
-            var force = true
-            while let self {
-                await self.refreshRemotes(force: force)
-                force = false
-                let wait = self.remotes.isEmpty ? 2 : (self.isVisible ? 3 : 9)
-                try? await Task.sleep(for: .seconds(wait))
-            }
-        }
-        Task { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             while let self {
                 if Config.flag(Key.checkUpdates) { _ = await self.checkUpdate() }
                 try? await Task.sleep(for: .seconds(6 * 3600))
+            }
+        }
+    }
+
+    private func syncRemoteTask() {
+        guard !remotes.isEmpty else {
+            remoteTask?.cancel()
+            remoteTask = nil
+            return
+        }
+        guard remoteTask == nil else { return }
+        remoteTask = Task { [weak self] in
+            var force = true
+            while !Task.isCancelled, let self {
+                await self.refreshRemotes(force: force)
+                force = false
+                try? await Task.sleep(for: .seconds(self.isVisible ? 3 : 9))
             }
         }
     }
@@ -154,6 +170,7 @@ final class Store: ObservableObject {
             }
         }
         if changed { remotes = next }
+        syncRemoteTask()
         if case let .remote(addr) = active, !next.contains(where: { $0.device.addr == addr }) {
             active = .local
             sheet = .none
@@ -221,9 +238,26 @@ final class Store: ObservableObject {
     }
 
     private func sampleHardware() {
-        local.record(telemetry.sample())
-        selfMb = telemetry.selfMemoryMb()
-        onChange()
+        let hw = telemetry.sample()
+        if isVisible {
+            local.record(hw)
+        } else {
+            hiddenSamples.append((hw, Date()))
+            hiddenSamples.removeAll { Date().timeIntervalSince($0.at) > NodeState.historySeconds }
+        }
+        // 메뉴 막대에는 CPU와 LLM 상태만 나오므로 둘 다 그대로면 알리지 않는다.
+        if announced?.cpu != hw.cpuPct || announced?.llm != local.llm.state {
+            announced = (hw.cpuPct, local.llm.state)
+            onChange()
+        }
+    }
+
+    private func flushHiddenSamples() {
+        guard !hiddenSamples.isEmpty else { return }
+        var next = local
+        for s in hiddenSamples { next.record(s.hw, at: s.at) }
+        hiddenSamples = []
+        local = next
     }
 
     /// 직접 눌러 확인했을 때 보여 줄 결과를 돌려준다.
@@ -242,7 +276,10 @@ final class Store: ObservableObject {
 
     func refreshLlm(force: Bool) async {
         let localLlm = await client.poll(force: force)
-        local.setLlm(localLlm)
+        var next = local
+        next.setLlm(localLlm)
+        guard next.llm != local.llm else { return }
+        local = next
         onChange()
     }
 
@@ -260,18 +297,21 @@ final class Store: ObservableObject {
             }
             for await (addr, result) in group {
                 guard let i = remotes.firstIndex(where: { $0.device.addr == addr }) else { continue }
+                // 한 번에 바꿔 넣어 장비마다 화면을 한 번만 다시 그린다.
+                var node = remotes[i].node
                 switch result {
-                case .skipped: break
+                case .skipped: continue
                 case let .ok(snap):
-                    remotes[i].node.online = true
-                    remotes[i].node.error = nil
-                    remotes[i].node.record(snap.hw)
-                    remotes[i].node.setLlm(snap.llm)
+                    node.online = true
+                    node.error = nil
+                    node.record(snap.hw)
+                    node.setLlm(snap.llm)
                 case let .failed(reason):
-                    remotes[i].node.online = false
-                    remotes[i].node.error = reason
-                    remotes[i].node.setLlm(LlmSnapshot())
+                    node.online = false
+                    node.error = reason
+                    node.setLlm(LlmSnapshot())
                 }
+                remotes[i].node = node
             }
         }
         onChange()

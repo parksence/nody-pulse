@@ -1,24 +1,30 @@
 import SwiftUI
 
-/// Windows 위젯과 같은 색. 시스템의 밝은·어두운 모드를 따라 바뀐다.
+/// Windows 위젯(draw.rs)과 같은 색. 시스템의 밝은·어두운 모드를 따라 바뀐다.
 enum Palette {
-    static let bg = dynamic(0xF1F3F6, 0x15171B)
-    static let card = dynamic(0xFFFFFF, 0x202329)
-    static let text = dynamic(0x191F28, 0xF3F5F8)
-    static let sub = dynamic(0x4E5866, 0xAEB6C2)
-    static let dim = dynamic(0x616B79, 0x8C95A3)
-    static let fill = dynamic(0xECEFF3, 0x2E323A)
-    static let fillHover = dynamic(0xE0E4EA, 0x3A3F49)
-    static let track = dynamic(0xE3E7ED, 0x202329)
-    static let thumb = dynamic(0xFFFFFF, 0x3A3F49)
-    static let accent = dynamic(0x1F6FF2, 0x2A6DE0)
-    static let accentHover = dynamic(0x185CCB, 0x3B7DEC)
-    static let accentSoft = dynamic(0xE6F0FF, 0x1B2C4A)
-    static let accentText = dynamic(0x185CCB, 0x86B4FF)
-    static let danger = dynamic(0xD92D3A, 0xFF7A82)
-    static let good = dynamic(0x12A150, 0x35C773)
-    static let wait = dynamic(0xD98300, 0xF2A53A)
-    static let edge = dynamic(0xD5DAE1, 0x343943)
+    static let bg = dynamic(0xF4F5F7, 0x131417)
+    static let card = dynamic(0xFFFFFF, 0x1E2025)
+    static let cardEdge = dynamic(0xE5E8EC, 0x2C2F37)
+    static let track = dynamic(0xEBEEF2, 0x181A1F)
+    static let divider = dynamic(0xE6E9EE, 0x292C34)
+    static let text = dynamic(0x191F28, 0xF4F5F7)
+    static let sub = dynamic(0x4E5968, 0xB0B8C4)
+    static let dim = dynamic(0x5E6876, 0x939CA9)
+    static let fill = dynamic(0xF0F2F5, 0x2A2D35)
+    static let fillHover = dynamic(0xE3E7ED, 0x363A45)
+    static let thumb = dynamic(0xFFFFFF, 0x3A3E4A)
+    static let accent = dynamic(0x0064FF, 0x0066F5)
+    static let accentHover = dynamic(0x0052CC, 0x1A6CF0)
+    static let accentSoft = dynamic(0xEBF3FF, 0x172B4D)
+    static let accentText = dynamic(0x0052CC, 0x7AB8FF)
+    static let good = dynamic(0x22B55A, 0x30D158)
+    static let wait = dynamic(0xF59E0B, 0xFF9F0A)
+    static let danger = dynamic(0xD32929, 0xFF6B6B)
+    static let edge = dynamic(0xD5DAE1, 0x343842)
+
+    static let cpu = dynamic(0x007AFF, 0x3B9AFF)
+    static let ram = dynamic(0x22B55A, 0x30D158)
+    static let gpu = dynamic(0x8B5CF6, 0xB57BFF)
 
     private static func dynamic(_ light: Int, _ dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? rgb(dark) : rgb(light) })
@@ -41,6 +47,47 @@ extension LlmState {
     }
 }
 
+/// 화면 전체가 함께 쓰는 글자 크기. Windows의 `Fonts`(draw.rs)와 같다.
+enum Type {
+    static let heading = Font.system(size: 20, weight: .bold)
+    static let value = Font.system(size: 27, weight: .bold).monospacedDigit()
+    static let compactValue = Font.system(size: 16, weight: .bold).monospacedDigit()
+    static let title = Font.system(size: 14, weight: .semibold)
+    static let body = Font.system(size: 13)
+    static let strong = Font.system(size: 13, weight: .semibold)
+    static let small = Font.system(size: 11.5).monospacedDigit()
+    static let notice = Font.system(size: 12)
+}
+
+/// 위젯 크기. Windows의 renderer.rs와 같다.
+enum Metrics {
+    static let width: CGFloat = 368
+    static let compactWidth: CGFloat = 296
+    static let pad: CGFloat = 14
+    static let gap: CGFloat = 10
+    static let header: CGFloat = 46
+    static let metric: CGFloat = 124
+    static let model: CGFloat = 46
+    static let compactMetric: CGFloat = 58
+    static let compactModel: CGFloat = 38
+    static let compactFoot: CGFloat = 4
+    static let sheetHead: CGFloat = 52
+    static let sheetPad: CGFloat = 6
+    static let sheetFoot: CGFloat = 48
+    static let row: CGFloat = 42
+    static let sheetRows = 5
+
+    static func rows(_ count: Int) -> CGFloat { CGFloat(min(max(count, 1), sheetRows)) * row }
+}
+
+private extension View {
+    /// 1px 테두리를 두른 상자
+    func cardSurface(_ radius: CGFloat, _ fill: Color = Palette.card) -> some View {
+        background(fill, in: RoundedRectangle(cornerRadius: radius))
+            .overlay(RoundedRectangle(cornerRadius: radius).strokeBorder(Palette.cardEdge))
+    }
+}
+
 private func gb(_ mb: UInt64) -> Double { Double(mb) / 1024 }
 /// 이 수까지는 탭으로 나란히 두고, 넘으면 목록에서 고르게 한다.
 private let maxTabs = 3
@@ -56,6 +103,8 @@ struct WidgetView: View {
     @ObservedObject var store: Store
     var actions = WidgetActions()
 
+    @State private var hoverModel = false
+
     private var node: NodeState { store.node }
     private var llm: LlmSnapshot { node.llm }
     private var t: LangText { store.lang.text }
@@ -65,27 +114,27 @@ struct WidgetView: View {
         VStack(spacing: 0) {
             header
             ZStack(alignment: .bottom) {
-                VStack(spacing: 8) {
+                VStack(spacing: Metrics.gap) {
                     banner
                     if !store.remotes.isEmpty { deviceBar }
-                    llmCard
                     metrics
-                    if !store.compact { footer }
+                    modelLine.padding(.top, store.compact ? -Metrics.gap : 0)
                 }
-                .padding(.horizontal, 12)
-                .padding(.bottom, store.compact ? 12 : 0)
+                .padding(.horizontal, Metrics.pad)
+                .padding(.bottom, store.compact ? Metrics.compactFoot : Metrics.pad)
+                .frame(maxHeight: sheetOpen ? .infinity : nil, alignment: .top)
                 if sheetOpen {
                     Color.black.opacity(0.4).onTapGesture { store.sheet = .none }
                     switch store.sheet {
-                    case .models: ModelSheet(store: store)
-                    case .devices: DeviceSheet(store: store)
+                    case .models: ModelSheet(store: store).padding(.top, Metrics.gap)
+                    case .devices: DeviceSheet(store: store).padding(.top, Metrics.gap)
                     case .none: EmptyView()
                     }
                 }
             }
         }
         .foregroundColor(Palette.text)
-        .frame(width: store.compact ? 288 : 344)
+        .frame(width: store.compact ? Metrics.compactWidth : Metrics.width)
         .fixedSize(horizontal: false, vertical: true)
         .background(Palette.bg)
         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -93,8 +142,8 @@ struct WidgetView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 2) {
-            Text("Nody Pulse").font(.system(size: 14, weight: .semibold))
+        HStack(spacing: 4) {
+            Text("Nody Pulse").font(Type.title)
             Spacer()
             IconButton(symbol: "gearshape", label: t.settings, action: actions.settings)
             IconButton(
@@ -110,8 +159,8 @@ struct WidgetView: View {
             }
             IconButton(symbol: "minus", label: t.hide, action: actions.hide)
         }
-        .padding(.leading, 16).padding(.trailing, 10)
-        .frame(height: 48)
+        .padding(.leading, Metrics.pad + 2).padding(.trailing, 10)
+        .frame(height: Metrics.header)
     }
 
     @ViewBuilder private var banner: some View {
@@ -124,11 +173,11 @@ struct WidgetView: View {
 
     private func bannerRow(_ text: String, _ button: String) -> some View {
         HStack {
-            Text(text).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Palette.accentText).lineLimit(1)
+            Text(text).font(Type.strong).foregroundColor(Palette.accentText).lineLimit(1)
             Spacer()
             Button(button, action: actions.update).buttonStyle(Filled(primary: true, height: 30)).fixedSize()
         }
-        .padding(.leading, 14).padding(.trailing, 7).frame(height: 44)
+        .padding(.leading, 13).padding(.trailing, 7).frame(height: 44)
         .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 12))
     }
 
@@ -158,12 +207,13 @@ struct WidgetView: View {
             store.sheet = .none
         } label: {
             HStack(spacing: 6) {
-                Text(name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                Text(name).font(Type.strong).lineLimit(1)
                 if let online { Circle().fill(online ? Palette.good : Palette.dim).frame(width: 6, height: 6) }
             }
             .foregroundColor(on ? Palette.text : Palette.sub)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(on ? Palette.thumb : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(on ? Palette.cardEdge : .clear))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -174,72 +224,60 @@ struct WidgetView: View {
         switch llm.state {
         case .loaded, .loading: return llm.title ?? ""
         case .idle: return t.noLoadedModel
-        case .offline: return node.online ? t.noLlmRunning : t.deviceOffline
+        case .offline: return node.online ? t.noLlmRunning : node.error ?? t.deviceOffline
         }
     }
 
-    private var detail: String {
-        guard llm.vramUsedMb > 0 else {
-            if llm.state != .offline { return store.lang.installedCount(llm.installed.count) }
-            if !node.online { return node.error ?? t.waitingResponse }
-            return t.searchingServers
-        }
-        var text = String(format: "%@ %.1fGB", t.unifiedMemory, gb(llm.vramUsedMb))
-        if store.active != .local {
-            text = String(format: "VRAM %.1f", gb(llm.vramUsedMb)) + (node.hw.vramTotalMb.map { String(format: " / %.1fGB", gb($0)) } ?? "GB")
-        }
-        if let ttl = llm.loaded.first?.ttlLabel, ttl.hasPrefix("~") { text += "  ·  \(store.lang.untilTime(ttl.dropFirst()))" }
-        return text
-    }
-
-    private var llmCard: some View {
-        VStack(alignment: .leading, spacing: store.compact ? 4 : 5) {
-            HStack(spacing: 7) {
-                Circle().fill(llm.state.color).frame(width: 8, height: 8)
-                Text(store.lang.statusLabel(llm.state)).foregroundColor(Palette.sub)
-                Spacer()
-                Text(llm.servers).foregroundColor(Palette.dim).lineLimit(1)
-            }
-            .font(.system(size: 11.5))
-            if let notice = node.visibleNotice, store.compact {
-                Text(notice).font(.system(size: 12.5)).foregroundColor(Palette.danger).lineLimit(1)
-            } else {
-                Text(title).font(.system(size: store.compact ? 14 : 18, weight: .semibold)).lineLimit(1)
-            }
-            if !store.compact {
-                if let notice = node.visibleNotice {
-                    Text(notice).font(.system(size: 11.5)).foregroundColor(Palette.danger).lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if !node.online && node.error != nil {
-                    Text(detail).font(.system(size: 11.5)).foregroundColor(Palette.sub).lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text(detail).font(.system(size: 12.5)).foregroundColor(Palette.sub).lineLimit(1)
+    /// 모델은 자주 볼 정보가 아니라서 한 줄로만 보여 주고, 누르면 목록을 연다.
+    private var modelLine: some View {
+        let active = llm.state == .loaded || llm.state == .loading
+        return HStack(spacing: 6) {
+            Button(action: openModels) {
+                HStack(spacing: 10) {
+                    if let notice = node.visibleNotice {
+                        Circle().fill(Palette.danger).frame(width: 8, height: 8)
+                        Text(notice).font(Type.notice).lineSpacing(2).foregroundColor(Palette.danger)
+                            .lineLimit(store.compact ? 1 : 3).fixedSize(horizontal: false, vertical: true)
+                            .padding(.vertical, store.compact ? 0 : 7)
+                        Spacer(minLength: 0)
+                    } else {
+                        Circle().fill(llm.state.color).frame(width: 8, height: 8)
+                        Text(title).font(store.compact ? Type.small : Type.body).foregroundColor(active ? Palette.text : Palette.sub).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if llm.state == .loading {
+                            Text(t.statusLoading).font(Type.small).foregroundColor(Palette.sub)
+                        } else if !canStart {
+                            Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Palette.sub)
+                        }
+                    }
                 }
-                buttons.padding(.top, 9)
+                .frame(maxWidth: .infinity, minHeight: store.compact ? Metrics.compactModel : Metrics.model, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(llm.state == .loading)
+            if canStart && node.visibleNotice == nil {
+                Button(t.startOllama) { store.toggleOllama() }.buttonStyle(Filled(primary: false, height: 30)).fixedSize()
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, store.compact ? 10 : 15)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
+        .padding(.leading, store.compact ? 4 : 16).padding(.trailing, canStart ? 8 : store.compact ? 4 : 14)
+        .background {
+            if !store.compact {
+                Color.clear.cardSurface(14, hoverModel && node.visibleNotice == nil ? Palette.fillHover : Palette.card)
+            }
+        }
+        .onHover { hoverModel = $0 }
     }
 
-    @ViewBuilder private var buttons: some View {
-        switch llm.state {
-        case .offline where store.active == .local:
-            Button(t.startOllama) { store.toggleOllama() }.buttonStyle(Filled(primary: true))
-        case .offline:
-            Button(t.openConnSettings, action: actions.settings).buttonStyle(Filled(primary: false))
-        case .loading:
-            Button(t.pleaseWait) {}.buttonStyle(Filled(primary: false)).disabled(true).opacity(0.7)
-        case .loaded where llm.canUnload:
-            HStack(spacing: 8) {
-                Button(t.changeModel) { store.sheet = .models }.buttonStyle(Filled(primary: true))
-                Button(t.unload) { store.unloadAll() }.buttonStyle(Filled(primary: false)).frame(width: 96)
-            }
-        default:
-            Button(t.selectModel) { store.sheet = .models }.buttonStyle(Filled(primary: true))
-        }
+    /// 이 Mac에 켜진 서버가 없어 바로 시작할 수 있는 상태
+    private var canStart: Bool { llm.state == .offline && store.active == .local && !store.compact }
+
+    private func openModels() {
+        if llm.state == .offline { return actions.settings() }
+        store.compact = false
+        store.sheet = .models
+        // 설치 목록은 1분 동안 다시 묻지 않으므로, 펼칠 때 새로 받은 모델까지 확인한다.
+        if store.active == .local { Task { await store.refreshLlm(force: true) } }
     }
 
     private var metrics: some View {
@@ -250,15 +288,15 @@ struct WidgetView: View {
                 f(s).map { CGPoint(x: 1 - last.timeIntervalSince(s.at) / NodeState.historySeconds, y: Double(min($0, 100)) / 100) }
             }
         }
-        return HStack(spacing: 8) {
-            Metric(title: "CPU", pct: hw.cpuPct, sub: store.lang.cores(hw.cpuSub),
+        return HStack(spacing: Metrics.gap) {
+            Metric(title: "CPU", color: Palette.cpu, pct: hw.cpuPct, sub: store.lang.cores(hw.cpuSub),
                    points: points { $0.cpu }, compact: store.compact)
-            Metric(title: t.memory, pct: hw.ramPct, sub: String(format: "%.1f / %.0fGB", gb(hw.ramUsedMb), gb(hw.ramTotalMb)),
+            Metric(title: t.memory, color: Palette.ram, pct: hw.ramPct, sub: String(format: "%.1f / %.0fGB", gb(hw.ramUsedMb), gb(hw.ramTotalMb)),
                    points: points { $0.ram }, compact: store.compact)
             if !hw.gpus.isEmpty {
                 let i = store.gpuIndex % hw.gpus.count
                 let g = hw.gpus[i]
-                Metric(title: hw.gpus.count > 1 ? "GPU \(i + 1)/\(hw.gpus.count)" : "GPU", pct: g.pct, sub: gpuSub(g),
+                Metric(title: hw.gpus.count > 1 ? "GPU \(i + 1)/\(hw.gpus.count)" : "GPU", color: Palette.gpu, pct: g.pct, sub: gpuSub(g),
                        points: points { $0.gpus.indices.contains(i) ? $0.gpus[i] : nil }, compact: store.compact)
                     .onTapGesture { store.gpuIndex = (i + 1) % hw.gpus.count }
             }
@@ -267,16 +305,6 @@ struct WidgetView: View {
 
     private func gpuSub(_ g: GpuInfo) -> String {
         [g.tempC.map { "\($0)°C" }, g.vramUsedMb.map { String(format: "%.1fGB", gb($0)) }].compactMap { $0 }.joined(separator: " · ")
-    }
-
-    private var footer: some View {
-        HStack {
-            Text("v\(appVersion)  ·  \(t.widgetLabel) \(Int(store.selfMb.rounded()))MB")
-            Spacer()
-            if !node.hw.gpus.isEmpty { Text(node.hw.gpus[store.gpuIndex % node.hw.gpus.count].name).lineLimit(1) }
-        }
-        .font(.system(size: 11)).foregroundColor(Palette.dim)
-        .padding(.horizontal, 4).frame(height: 30).padding(.top, -4)
     }
 }
 
@@ -290,10 +318,10 @@ private struct DeviceSelectorBar: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                Circle().fill(online ? Palette.good : Palette.dim).frame(width: 7, height: 7)
-                Text(name).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Palette.text).lineLimit(1)
+                Circle().fill(online ? Palette.good : Palette.dim).frame(width: 8, height: 8)
+                Text(name).font(Type.strong).foregroundColor(Palette.text).lineLimit(1)
                 Spacer()
-                Text(countLabel).font(.system(size: 11.5)).foregroundColor(Palette.sub)
+                Text(countLabel).font(Type.small).foregroundColor(Palette.sub)
                 Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundColor(Palette.sub)
             }
             .padding(.horizontal, 14).frame(height: 36)
@@ -314,14 +342,15 @@ private struct DeviceSheet: View {
         let t = store.lang.text
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text(t.selectDevice).font(.system(size: 14, weight: .semibold))
+                Text(t.selectDevice).font(Type.title)
                 Spacer()
-                Text(store.lang.devicesShortCount(nodes.count)).font(.system(size: 11.5)).foregroundColor(Palette.dim)
+                Text(store.lang.devicesShortCount(nodes.count)).font(Type.small).foregroundColor(Palette.dim)
                 IconButton(symbol: "xmark", label: t.close) { store.sheet = .none }
             }
-            .padding(.leading, 20).padding(.trailing, 14).frame(height: 50)
+            .padding(.leading, 20).padding(.trailing, Metrics.pad).frame(height: Metrics.sheetHead)
+            Palette.divider.frame(height: 1)
             ScrollView {
-                VStack(spacing: 2) {
+                VStack(spacing: 0) {
                     ForEach(nodes, id: \.id) { item in
                         DeviceRow(node: item.node, lang: store.lang, selected: item.id == store.active) {
                             store.active = item.id
@@ -332,8 +361,8 @@ private struct DeviceSheet: View {
                 }
                 .padding(.horizontal, 10)
             }
-            .frame(height: CGFloat(min(max(nodes.count, 1), 5)) * 40)
-            .padding(.bottom, 10)
+            .frame(height: Metrics.rows(nodes.count))
+            .padding(.vertical, Metrics.sheetPad)
         }
         .background(Palette.card)
         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -359,17 +388,18 @@ private struct DeviceRow: View {
     var body: some View {
         Button(action: pick) {
             HStack(spacing: 8) {
-                Circle().fill(node.online ? node.llm.state.color : Palette.dim).frame(width: 7, height: 7)
-                Text(node.name).font(.system(size: 12.5, weight: selected ? .semibold : .regular)).lineLimit(1)
+                Circle().fill(node.online ? node.llm.state.color : Palette.dim).frame(width: 8, height: 8)
+                Text(node.name).font(selected ? Type.strong : Type.body).lineLimit(1)
                 Spacer()
-                Text(info).font(.system(size: 11.5)).foregroundColor(selected ? Palette.accentText : Palette.dim).lineLimit(1)
+                Text(info).font(Type.small).foregroundColor(selected ? Palette.accentText : Palette.dim).lineLimit(1)
                 if selected {
                     Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
                 }
             }
             .foregroundColor(selected ? Palette.accentText : Palette.text)
-            .padding(.horizontal, 12).frame(height: 38)
+            .padding(.horizontal, 11).frame(height: Metrics.row - 2)
             .background(selected ? Palette.accentSoft : hover ? Palette.fill : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .padding(.vertical, 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -381,6 +411,19 @@ private struct DeviceRow: View {
 private struct ModelSheet: View {
     @ObservedObject var store: Store
 
+    private var detail: String {
+        let (llm, hw) = (store.node.llm, store.node.hw)
+        var parts: [String] = []
+        if llm.vramUsedMb > 0 {
+            let used = String(format: "%.1f", gb(llm.vramUsedMb))
+            parts.append(store.active == .local
+                ? "\(store.lang.text.memory) \(used)GB"
+                : "VRAM \(used)" + (hw.vramTotalMb.map { String(format: " / %.1fGB", gb($0)) } ?? "GB"))
+        }
+        if let ttl = llm.loaded.first?.ttlLabel, ttl.hasPrefix("~") { parts.append(store.lang.untilTime(ttl.dropFirst())) }
+        return parts.joined(separator: "  ·  ")
+    }
+
     var body: some View {
         let llm = store.node.llm
         let models = llm.installed
@@ -388,16 +431,17 @@ private struct ModelSheet: View {
         let t = store.lang.text
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text(t.selectModel).font(.system(size: 14, weight: .semibold))
+                Text(t.selectModel).font(Type.title)
                 Spacer()
-                Text(store.lang.sheetInstalledCount(models.count)).font(.system(size: 11.5)).foregroundColor(Palette.dim)
+                Text(store.lang.sheetInstalledCount(models.count)).font(Type.small).foregroundColor(Palette.dim)
                 IconButton(symbol: "xmark", label: t.close) { store.sheet = .none }
             }
-            .padding(.leading, 20).padding(.trailing, 14).frame(height: 50)
+            .padding(.leading, 20).padding(.trailing, Metrics.pad).frame(height: Metrics.sheetHead)
+            Palette.divider.frame(height: 1)
             ScrollView {
-                VStack(spacing: 2) {
+                VStack(spacing: 0) {
                     if models.isEmpty {
-                        Text(t.noSwitchableModels).font(.system(size: 12.5)).foregroundColor(Palette.dim).frame(height: 38)
+                        Text(t.noSwitchableModels).font(Type.body).foregroundColor(Palette.dim).frame(height: Metrics.row)
                     }
                     ForEach(models) { m in
                         ModelRow(model: m, loaded: llm.isLoaded(m), activeLabel: t.statusLoaded, showServer: severalServers) { store.pick(m) }
@@ -405,8 +449,21 @@ private struct ModelSheet: View {
                 }
                 .padding(.horizontal, 10)
             }
-            .frame(height: CGFloat(min(max(models.count, 1), 5)) * 40)
-            .padding(.bottom, 10)
+            .frame(height: Metrics.rows(models.count))
+            .padding(.vertical, Metrics.sheetPad)
+            if llm.canUnload {
+                Palette.divider.frame(height: 1)
+                HStack {
+                    Text(detail).font(Type.small).foregroundColor(Palette.dim).lineLimit(1)
+                    Spacer()
+                    Button(t.unload) {
+                        store.sheet = .none
+                        store.unloadAll()
+                    }
+                    .buttonStyle(Filled(primary: false, height: 30)).fixedSize()
+                }
+                .padding(.leading, 20).padding(.trailing, Metrics.pad).frame(height: Metrics.sheetFoot)
+            }
         }
         .background(Palette.card)
         .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -424,19 +481,20 @@ private struct ModelRow: View {
     var body: some View {
         Button(action: pick) {
             HStack(spacing: 8) {
-                Text(model.name).font(.system(size: 12.5, weight: loaded ? .semibold : .regular)).lineLimit(1)
+                Text(model.name).font(loaded ? Type.strong : Type.body).lineLimit(1)
                 Spacer()
                 if loaded {
-                    Text(activeLabel).font(.system(size: 11.5))
+                    Text(activeLabel).font(Type.small)
                     Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
                 } else {
                     Text(showServer ? "\(model.provider.label)  ·  \(model.sizeText)" : model.sizeText)
-                        .font(.system(size: 11.5)).foregroundColor(Palette.dim).lineLimit(1).fixedSize()
+                        .font(Type.small).foregroundColor(Palette.dim).lineLimit(1).fixedSize()
                 }
             }
             .foregroundColor(loaded ? Palette.accentText : Palette.text)
-            .padding(.horizontal, 12).frame(height: 38)
+            .padding(.horizontal, 11).frame(height: Metrics.row - 2)
             .background(loaded ? Palette.accentSoft : hover ? Palette.fill : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .padding(.vertical, 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -446,29 +504,42 @@ private struct ModelRow: View {
 
 private struct Metric: View {
     let title: String
+    let color: Color
     let pct: Int?
     let sub: String
     let points: [CGPoint]
     let compact: Bool
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 11.5)).foregroundColor(Palette.dim)
-            Text(pct.map { "\($0)%" } ?? "–").font(.system(size: compact ? 14 : 21, weight: .semibold).monospacedDigit())
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title).font(Type.small).foregroundColor(Palette.dim).frame(height: 16)
+            Text(pct.map { "\($0)%" } ?? "–")
+                .font(compact ? Type.compactValue : Type.value)
+                .foregroundColor(pct == nil ? Palette.dim : Palette.text)
+                .frame(height: compact ? 22 : 34)
+                .padding(.top, compact ? 2 : 1)
             if !compact {
                 ZStack(alignment: .bottom) {
-                    Rectangle().fill(Palette.fill).frame(height: 1)
-                    Graph(points: points, closed: true).fill(Palette.accent.opacity(0.14))
-                    Graph(points: points, closed: false).stroke(Palette.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                    Rectangle().fill(Palette.divider).frame(height: 1)
+                    if points.count > 1 {
+                        Graph(points: points, closed: true).fill(color.opacity(scheme == .dark ? 0.22 : 0.18))
+                        Graph(points: points, closed: false).stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                    }
+                    // 기록이 한두 개뿐이어도 지금 값이 어디인지 보이게 한다.
+                    NowDot(point: points.last, radius: 5).fill(color.opacity(0.22))
+                    NowDot(point: points.last, radius: 2.5).fill(color)
                 }
-                .frame(height: 24).padding(.top, 4).padding(.bottom, 3)
-                Text(sub).font(.system(size: 11)).foregroundColor(Palette.dim)
+                .frame(height: 26).padding(.top, 6).padding(.trailing, 2)
+                Text(sub).font(Type.small).foregroundColor(Palette.dim).frame(height: 16).padding(.top, 4)
             }
+            Spacer(minLength: 0)
         }
         .lineLimit(1)
-        .padding(.horizontal, 12).padding(.vertical, compact ? 8 : 10)
+        .padding(.horizontal, compact ? 11 : 13).padding(.top, compact ? 9 : 11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.card, in: RoundedRectangle(cornerRadius: compact ? 12 : 14))
+        .frame(height: compact ? Metrics.compactMetric : Metrics.metric)
+        .cardSurface(compact ? 12 : 16)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
@@ -493,6 +564,18 @@ struct Graph: Shape {
     }
 }
 
+/// 그래프 끝에서 지금 값을 가리키는 점
+private struct NowDot: Shape {
+    let point: CGPoint?
+    let radius: CGFloat
+
+    func path(in r: CGRect) -> Path {
+        guard let point else { return Path() }
+        let at = CGPoint(x: r.minX + r.width * point.x, y: r.maxY - r.height * point.y)
+        return Path(ellipseIn: CGRect(x: at.x - radius, y: at.y - radius, width: radius * 2, height: radius * 2))
+    }
+}
+
 private struct IconButton: View {
     let symbol: String
     let label: String
@@ -505,7 +588,7 @@ private struct IconButton: View {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundColor(on ? Palette.accentText : Palette.sub)
-                .frame(width: 30, height: 30)
+                .frame(width: 28, height: 28)
                 .background(hover ? Palette.fillHover : .clear, in: RoundedRectangle(cornerRadius: 8))
                 .contentShape(Rectangle())
         }
@@ -530,7 +613,7 @@ private struct Filled: ButtonStyle {
         var body: some View {
             let strong = hover || configuration.isPressed
             configuration.label
-                .font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                .font(Type.strong).lineLimit(1)
                 .foregroundColor(style.primary ? .white : Palette.text)
                 .padding(.horizontal, 12)
                 .frame(maxWidth: .infinity).frame(height: style.height)
@@ -544,8 +627,45 @@ private struct Filled: ButtonStyle {
     }
 }
 
+/// 테두리가 또렷한 입력칸. 고르면 테두리가 강조색으로 바뀐다.
+private struct InputBox<Field: View>: View {
+    @ViewBuilder let field: Field
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        field
+            .labelsHidden().textFieldStyle(.plain).font(Type.body).focused($focused)
+            .padding(.horizontal, 10).frame(height: 30)
+            .background(Palette.fill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? Palette.accentText : Palette.cardEdge, lineWidth: focused ? 2 : 1))
+    }
+}
+
+enum SettingsPage: CaseIterable {
+    case models, general, devices
+
+    var symbol: String {
+        switch self {
+        case .models: return "cpu"
+        case .general: return "gearshape"
+        case .devices: return "laptopcomputer.and.iphone"
+        }
+    }
+
+    func name(_ t: LangText) -> String {
+        switch self {
+        case .models: return t.navModels
+        case .general: return t.navGeneral
+        case .devices: return t.secDevices
+        }
+    }
+}
+
+/// 왼쪽 메뉴와 오른쪽 상자로 나눈 설정 창. 바꾸면 바로 반영된다.
 struct SettingsView: View {
     @ObservedObject var store: Store
+    @State var page = SettingsPage.models
+    @State var showAddresses = false
     @AppStorage(Key.ollamaURL) private var ollama = ""
     @AppStorage(Key.lmStudioURL) private var lmStudio = ""
     @AppStorage(Key.lmStudioToken) private var lmToken = ""
@@ -559,101 +679,274 @@ struct SettingsView: View {
     @State private var devices: [Device] = Config.devices()
     @State private var newCode = ""
     @State private var codeError: String?
-    @State private var copyStatus: (ok: Bool, text: String)?
+    @State var copyStatus: (ok: Bool, text: String)?
     @State private var login = LoginItem.isOn
     @State private var loginError: String?
+    @State private var updateStatus: String?
 
     private var t: LangText { store.lang.text }
 
     var body: some View {
-        Form {
-            Section(t.secDevices) {
-                if devices.isEmpty {
-                    Text(t.noDevicesYet).font(.caption).foregroundColor(.secondary)
+        HStack(spacing: 0) {
+            VStack(spacing: 4) {
+                ForEach(SettingsPage.allCases, id: \.self) { navRow($0) }
+                Spacer()
+            }
+            .padding(.horizontal, 10).padding(.vertical, 16).frame(width: 176)
+            .background(Palette.track)
+            .overlay(alignment: .trailing) { Palette.divider.frame(width: 1) }
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 6) {
+                    if showAddresses {
+                        IconButton(symbol: "chevron.left", label: t.navModels, on: true) { showAddresses = false }
+                    }
+                    Text(showAddresses ? t.addresses : page.name(t)).font(Type.heading)
                 }
-                ForEach(devices) { d in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(d.name).font(.system(size: 13, weight: .medium))
-                            Text(d.addr).font(.caption).foregroundColor(.secondary)
+                .frame(height: 28)
+                switch page {
+                case .models: if showAddresses { addresses } else { models }
+                case .general: general
+                case .devices: devicesPage
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .font(Type.body)
+        .foregroundColor(Palette.text)
+        .toggleStyle(.switch)
+        .tint(Palette.good)
+        .frame(width: 680, height: 484)
+        .background(Palette.bg)
+        .onAppear { devices = Config.devices() }
+        .onChange(of: store.lang) { _ in
+            // 이미 띄운 안내와 오류는 예전 언어로 적혀 있다.
+            (copyStatus, codeError, updateStatus) = (nil, nil, nil)
+        }
+    }
+
+    private func navRow(_ p: SettingsPage) -> some View {
+        let on = page == p
+        return Button {
+            page = p
+            showAddresses = false
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: p.symbol).font(.system(size: 13)).frame(width: 20)
+                Text(p.name(t)).fontWeight(on ? .semibold : .regular).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .foregroundColor(on ? Palette.accentText : Palette.text)
+            .padding(.horizontal, 10).frame(height: 36)
+            .background(on ? Palette.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    private func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 0, content: content)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .cardSurface(14)
+    }
+
+    private var line: some View { Palette.divider.frame(height: 1).padding(.horizontal, 16) }
+
+    private func row<C: View>(_ title: String, _ desc: String? = nil, @ViewBuilder _ control: () -> C) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                if let desc { caption(desc) }
+            }
+            Spacer(minLength: 8)
+            control()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10).frame(minHeight: 50)
+    }
+
+    private func caption(_ text: String, _ color: Color = Palette.dim) -> some View {
+        Text(text).font(Type.notice).lineSpacing(3).foregroundColor(color).fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 방금 한 일의 결과를 담는 옅은 색 상자
+    private func callout(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(Type.strong).foregroundColor(Palette.accentText)
+            caption(text, Palette.text)
+        }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func toggle(_ title: String, _ desc: String? = nil, _ on: Binding<Bool>) -> some View {
+        row(title, desc) { Toggle(title, isOn: on).labelsHidden() }
+    }
+
+    // MARK: 모델
+
+    private func isOnline(_ p: Provider) -> Bool { store.local.llm.servers.components(separatedBy: " · ").contains(p.label) }
+
+    @ViewBuilder private var models: some View {
+        let ready = Provider.allCases.contains(where: isOnline)
+        card {
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: ready ? "checkmark" : "cpu")
+                    .font(.system(size: 14, weight: .bold)).foregroundColor(.white)
+                    .frame(width: 32, height: 32).background(ready ? Palette.good : Palette.dim, in: Circle())
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(ready ? t.readyTitle : t.noneTitle).font(Type.title)
+                    caption(ready ? t.readyBody : t.noneBody, Palette.sub)
+                    if !ready {
+                        HStack(spacing: 8) {
+                            Button(t.startOllama) { store.toggleOllama() }.buttonStyle(Filled(primary: true, height: 30))
+                            Button(t.getOllama) { NSWorkspace.shared.open(URL(string: "https://ollama.com/download")!) }
+                                .buttonStyle(Filled(primary: false, height: 30))
                         }
-                        Spacer()
-                        Button(t.remove) { removeDevice(d) }
+                        .fixedSize().padding(.top, 5)
                     }
                 }
-                HStack(spacing: 8) {
-                    TextField(t.codeLabel, text: $newCode, prompt: Text("nodypulse://…"))
-                        .labelsHidden()
-                        .onSubmit { addDevice() }
-                    Button(t.add) { addDevice() }
-                        .disabled(newCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                if let codeError {
-                    Text(codeError).foregroundColor(Palette.danger).font(.caption)
+            }
+            .padding(16)
+        }
+        card {
+            // 널리 쓰는 두 서버는 늘 보여 주고, 나머지는 켜져 있을 때만 보여 준다.
+            let shown = Provider.allCases.filter { $0 == .ollama || $0 == .lmStudio || isOnline($0) }
+            ForEach(shown, id: \.self) { p in
+                if p != shown.first { line }
+                row(p.label) {
+                    let on = isOnline(p)
+                    let count = store.local.llm.installed.filter { $0.provider == p }.count
+                    Text(!on ? t.notRunning : count == 0 ? t.connected : "\(t.connected)  ·  \(store.lang.installedCount(count))")
+                        .foregroundColor(Palette.dim)
+                    Circle().fill(on ? Palette.good : Palette.dim).frame(width: 8, height: 8)
                 }
             }
-            Section(t.secShareMac) {
-                Toggle(t.chkShareMac, isOn: $share)
-                    .onChange(of: share) { on in
-                        copyStatus = nil
-                        store.syncShare {
-                            if on {
-                                let res = store.copyConnectionCode()
-                                copyStatus = (res.ok, res.message)
-                            }
-                        }
-                    }
-                Text(t.shareNoteMac).font(.caption).foregroundColor(.secondary)
-                HStack {
-                    Button(t.copyCodeBtn) {
-                        let res = store.copyConnectionCode()
-                        copyStatus = (res.ok, res.message)
-                    }
-                    .disabled(!store.isSharing)
-                    Spacer()
+        }
+        card {
+            toggle(t.chkSwap, t.swapDesc, $swap)
+            line
+            Button { showAddresses = true } label: {
+                row(t.addresses) {
+                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundColor(Palette.dim)
                 }
-                if let err = store.shareError {
-                    Text(err).foregroundColor(Palette.danger).font(.caption)
-                } else if let copyStatus {
-                    Text(copyStatus.text)
-                        .foregroundColor(copyStatus.ok ? Palette.accentText : Palette.danger)
-                        .font(.caption)
-                }
+                .contentShape(Rectangle())
             }
-            Section(t.secLlm) {
-                TextField("Ollama", text: $ollama)
-                TextField("LM Studio", text: $lmStudio)
-                SecureField(t.lmToken, text: $lmToken)
-                TextField("llama.cpp", text: $llama)
-                TextField("vLLM", text: $vllm)
-            }
-            Section(t.secBehavior) {
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder private var addresses: some View {
+        caption(t.addressesDesc)
+        card {
+            addressRow("Ollama", $ollama)
+            line
+            addressRow("LM Studio", $lmStudio)
+            line
+            addressRow("llama.cpp", $llama)
+            line
+            addressRow("vLLM", $vllm)
+            line
+            row(t.lmToken) { InputBox { SecureField(t.lmToken, text: $lmToken) }.frame(width: 260) }
+        }
+    }
+
+    private func addressRow(_ name: String, _ text: Binding<String>) -> some View {
+        row(name) { InputBox { TextField(name, text: text) }.frame(width: 260) }
+    }
+
+    // MARK: 일반
+
+    @ViewBuilder private var general: some View {
+        card {
+            row(t.themeLabel) {
                 Picker(t.themeLabel, selection: $theme) {
-                    Text(t.themeAutoMac).tag("auto")
+                    Text(t.auto).tag("auto")
                     Text(t.themeLight).tag("light")
                     Text(t.themeDark).tag("dark")
                 }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+            }
+            line
+            row(t.languageLabel) {
                 Picker(t.languageLabel, selection: $language) {
                     Text(t.langAuto).tag("auto")
-                    ForEach(Lang.allCases, id: \.rawValue) { l in
-                        Text(l.nativeName).tag(l.rawValue)
+                    ForEach(Lang.allCases, id: \.rawValue) { l in Text(l.nativeName).tag(l.rawValue) }
+                }
+                .labelsHidden().fixedSize()
+                .onChange(of: language) { _ in store.syncLanguage() }
+            }
+        }
+        card {
+            toggle(t.autostartMac, nil, $login)
+                .onChange(of: login) { on in
+                    loginError = LoginItem.set(on)
+                    if loginError != nil { login = LoginItem.isOn }
+                }
+            if let loginError { caption(loginError, Palette.danger).padding([.horizontal, .bottom], 16) }
+            line
+            toggle(t.chkUpdates, t.updatesDesc, $updates)
+        }
+        card {
+            row("\(t.version)  \(appVersion)", updateStatus) {
+                Button(t.checkUpdates) { Task { updateStatus = await store.checkUpdate() } }
+                    .buttonStyle(Filled(primary: false, height: 30)).fixedSize()
+            }
+        }
+    }
+
+    // MARK: 다른 장비
+
+    @ViewBuilder private var devicesPage: some View {
+        // 이미 쓰고 있는 사람에게는 선택 사항이라는 안내가 필요 없다.
+        if devices.isEmpty && !share { caption(t.devicesOptional) }
+        ScrollView {
+            VStack(spacing: 12) {
+                card {
+                    toggle(t.shareTitle, t.shareDesc, $share)
+                        .onChange(of: share) { on in
+                            copyStatus = nil
+                            store.syncShare { if on { copyCode() } }
+                        }
+                    if store.isSharing {
+                        Button(t.copyCodeBtn, action: copyCode).buttonStyle(Filled(primary: false, height: 30)).fixedSize()
+                            .padding([.horizontal, .bottom], 16)
+                    }
+                    if let err = store.shareError {
+                        caption(err, Palette.danger).padding([.horizontal, .bottom], 16)
+                    } else if share, store.isSharing, let copyStatus {
+                        callout(copyStatus.ok ? t.codeCopiedTitle : t.codeTitle, copyStatus.text).padding([.horizontal, .bottom], 16)
                     }
                 }
-                .onChange(of: language) { _ in store.syncLanguage() }
-                Toggle(t.chkSwap, isOn: $swap)
-                Toggle(t.chkUpdates, isOn: $updates)
-                Toggle(t.autostartMac, isOn: $login)
-                    .onChange(of: login) { on in
-                        loginError = LoginItem.set(on)
-                        if loginError != nil { login = LoginItem.isOn }
+                card {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(t.addTitle)
+                        caption(t.addDesc)
                     }
-                if let loginError { Text(loginError).foregroundColor(Palette.danger).font(.caption) }
+                    .padding(.horizontal, 16).padding(.top, 12)
+                    HStack(spacing: 8) {
+                        InputBox { TextField(t.codeLabel, text: $newCode, prompt: Text("nodypulse://…")).onSubmit { addDevice() } }
+                        Button(t.add) { addDevice() }.buttonStyle(Filled(primary: true, height: 30)).fixedSize()
+                    }
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    if let codeError { caption(codeError, Palette.danger).padding([.horizontal, .bottom], 16) }
+                    ForEach(devices) { d in
+                        line
+                        row(d.name, d.addr) {
+                            Button(t.remove) { removeDevice(d) }.buttonStyle(Filled(primary: false, height: 28)).fixedSize()
+                        }
+                    }
+                }
             }
-            Text(t.settingsFooterMac).font(.caption).foregroundColor(.secondary)
+            .padding(.bottom, 28)
         }
-        .formStyle(.grouped)
-        .frame(width: 480, height: 700)
-        .onAppear { devices = Config.devices() }
+        .padding(.bottom, -28)  // 넘치는 목록은 창 끝까지 이어져 보이게 한다.
+    }
+
+    private func copyCode() {
+        let res = store.copyConnectionCode()
+        copyStatus = (res.ok, res.message)
     }
 
     private func addDevice() {

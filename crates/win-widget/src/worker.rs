@@ -1,5 +1,6 @@
 //! 백그라운드 스레드. 측정, LLM 조회, 모델 교체를 따로 돌려서 로드가 길어져도 수치가 멈추지 않는다.
 
+use crate::platform;
 use crate::state::{device_id, ActiveNode, AppShared, Wake};
 use nody_pulse_core::config::{ConfigFile, Reload};
 use nody_pulse_core::device::Device;
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,8 +78,7 @@ pub fn llm_loop(shared: Arc<AppShared>, rx: Receiver<Wake>) {
             let cfg = shared.config();
             let vram_total = shared.read().local.snap.hw.vram_total_mb.unwrap_or(0);
             let llm = monitor.poll(&Endpoints::from(&*cfg), vram_total, force);
-            shared.write().local.set_llm(llm);
-            shared.repaint();
+            shared.update_local_llm(llm);
         }
         let ms = shared.config().llm_poll_visible_ms;
         let ms = if shared.is_visible() { ms } else { ms * 3 };
@@ -88,8 +89,19 @@ pub fn llm_loop(shared: Arc<AppShared>, rx: Receiver<Wake>) {
     }
 }
 
+/// 등록한 장비가 처음 생겼을 때 한 번만 조회 스레드를 띄운다.
+pub fn start_remotes(shared: &Arc<AppShared>) {
+    if shared.read().remotes.is_empty() {
+        return;
+    }
+    if let Some(rx) = shared.open_remote_channel() {
+        let shared = Arc::clone(shared);
+        std::thread::spawn(move || remote_loop(shared, rx));
+    }
+}
+
 /// 등록한 장비들을 동시에 조회한다. 꺼진 장비가 있어도 다른 장비나 이 PC의 조회는 늦어지지 않는다.
-pub fn remote_loop(shared: Arc<AppShared>, rx: Receiver<Wake>) {
+fn remote_loop(shared: Arc<AppShared>, rx: Receiver<Wake>) {
     let mut pollers: HashMap<u64, RemotePoller> = HashMap::new();
     let mut force = true;
     loop {
@@ -99,13 +111,19 @@ pub fn remote_loop(shared: Arc<AppShared>, rx: Receiver<Wake>) {
             for d in &devices {
                 pollers.entry(device_id(d)).or_insert_with(RemotePoller::new);
             }
-            std::thread::scope(|scope| {
-                for (id, poller) in &mut pollers {
-                    let Some(d) = devices.iter().find(|d| device_id(d) == *id) else { continue };
-                    let shared = &*shared;
-                    scope.spawn(move || poller.poll(shared, d, force));
-                }
-            });
+            let mut jobs: Vec<_> =
+                pollers.iter_mut().filter_map(|(id, p)| Some((p, devices.iter().find(|d| device_id(d) == *id)?))).collect();
+            if let [(poller, d)] = &mut jobs[..] {
+                // 한 대뿐이면 이 스레드에서 바로 묻는다.
+                poller.poll(&shared, d, force);
+            } else {
+                std::thread::scope(|scope| {
+                    for (poller, d) in jobs {
+                        let shared = &*shared;
+                        scope.spawn(move || poller.poll(shared, d, force));
+                    }
+                });
+            }
         }
         // 등록한 장비가 없으면 설정이 바뀔 때까지 깨어나지 않는다.
         let ms = match (devices.is_empty(), shared.is_visible()) {
@@ -255,6 +273,22 @@ pub fn unload_models(shared: &Arc<AppShared>, which: ActiveNode) {
     start_job(shared, which, shared.lang().text().unloading_model.to_string(), move |shared| match which {
         ActiveNode::Remote(id) => post_remote(shared, id, "/llm/unload", serde_json::json!({})),
         ActiveNode::Local => shared.control.unload(&Endpoints::from(&*shared.config()), &loaded),
+    });
+}
+
+/// 다른 프로그램이 당장 쓰지 않는 메모리를 비우고 결과를 위젯에 보여 준다.
+pub fn clean_memory(shared: &Arc<AppShared>) {
+    if shared.cleaning.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        let freed_mb = platform::trim_memory();
+        let lang = shared.lang();
+        // 이보다 적으면 측정 오차와 구분되지 않는다.
+        shared.info(if freed_mb >= 100 { lang.memory_freed(freed_mb as f64 / 1024.0) } else { lang.text().clean_none.into() });
+        shared.cleaning.store(false, Ordering::Relaxed);
+        shared.wake(Wake::Now);
     });
 }
 

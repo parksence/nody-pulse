@@ -107,9 +107,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             shownIcon = llm.state
             btn.image = Self.icon(llm.state)
         }
-        let title = " CPU \(store.local.hw.cpuPct)%"
+        let title = " CPU \(store.latestHw.cpuPct)%"
         if btn.title != title { btn.title = title }
-        btn.toolTip = llm.title ?? store.lang.text.noLoadedModel
+        let tip = llm.title ?? store.lang.text.noLoadedModel
+        if btn.toolTip != tip { btn.toolTip = tip }
     }
 
     private static func icon(_ state: LlmState) -> NSImage {
@@ -213,12 +214,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.title = store.lang.text.settingsTitle
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.center()
             settings = w
         }
         settings?.title = store.lang.text.settingsTitle
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
+    }
+
+    /// 설정 화면과 그 그림 버퍼를 닫는 즉시 놓아 준다. 다음에 열 때 새로 만든다.
+    func windowWillClose(_ notification: Notification) {
+        guard let w = notification.object as? NSWindow, w === settings else { return }
+        settings = nil
+        // 닫는 중인 창의 내용을 지금 비우면 AppKit이 이어서 쓰다 죽을 수 있어 한 박자 미룬다.
+        DispatchQueue.main.async { w.contentViewController = nil }
     }
 
     // MARK: 위젯 창
