@@ -81,8 +81,12 @@ final class ActiveWindow: NSWindow {
     store.syncLanguage()
 
     set(Key.share, false)
-    let (off, offPlain) = (await render(host(noted)), await render(host(plain)))
+    store.isSharing = false
+    let offNoted = SettingsView(store: store, page: .devices, copyStatus: (true, store.lang.text.copiedLanShort))
+    let offEmpty = SettingsView(store: store, page: .devices)
+    let (off, offPlain) = (await render(host(offNoted)), await render(host(offEmpty)))
     check(off == offPlain, "공유가 꺼져 있으면 복사 안내를 숨김(REG-014)")
+    store.isSharing = true
     set(Key.share, true)
 }
 

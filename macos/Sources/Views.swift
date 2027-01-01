@@ -915,7 +915,7 @@ struct SettingsView: View {
                     }
                     if let err = store.shareError {
                         caption(err, Palette.danger).padding([.horizontal, .bottom], 16)
-                    } else if share, let copyStatus {
+                    } else if share, store.isSharing, let copyStatus {
                         callout(copyStatus.ok ? t.codeCopiedTitle : t.codeTitle, copyStatus.text).padding([.horizontal, .bottom], 16)
                     }
                 }
