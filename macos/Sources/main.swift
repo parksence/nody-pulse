@@ -1,0 +1,224 @@
+import AppKit
+import Combine
+import ServiceManagement
+import SwiftUI
+
+let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+
+enum LoginItem {
+    static var isOn: Bool { SMAppService.mainApp.status == .enabled }
+
+    /// 실패하면 이유를 돌려준다.
+    static func set(_ on: Bool) -> String? {
+        guard on != isOn else { return nil }
+        do {
+            try on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+            return nil
+        } catch {
+            return "설정하지 못했습니다: \(error.localizedDescription)"
+        }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let store = Store()
+    private var statusItem: NSStatusItem!
+    private var panel: NSPanel!
+    private var settings: NSWindow?
+    /// 내용에 따라 높이가 바뀌어도 위쪽 모서리는 제자리에 있도록 기억한다.
+    private var topLeft = NSPoint.zero
+    private var lastSize = NSSize.zero
+    private var shownIcon: LlmState?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.register(defaults: Config.defaults)
+        NSApp.setActivationPolicy(.accessory)
+        makeStatusItem()
+        makePanel()
+        store.onChange = { [weak self] in self?.updateStatusItem() }
+        store.start()
+        panel.orderFront(nil)
+    }
+
+    // MARK: 메뉴 막대
+
+    private func makeStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        guard let btn = statusItem.button else { return }
+        btn.imagePosition = .imageLeading
+        btn.target = self
+        btn.action = #selector(statusClicked)
+        btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        updateStatusItem()
+    }
+
+    private func updateStatusItem() {
+        guard let btn = statusItem?.button else { return }
+        let llm = store.local.llm
+        if shownIcon != llm.state {
+            shownIcon = llm.state
+            btn.image = Self.icon(llm.state)
+        }
+        let title = " CPU \(store.local.hw.cpuPct)%"
+        if btn.title != title { btn.title = title }
+        btn.toolTip = llm.title ?? "로드된 모델 없음"
+    }
+
+    private static func icon(_ state: LlmState) -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 16), flipped: true) { _ in
+            let p = NSBezierPath()
+            p.move(to: NSPoint(x: 1, y: 8.5))
+            for (x, y) in [(5, 8.5), (7.5, 3), (11, 13.5), (13, 8.5), (17, 8.5)] { p.line(to: NSPoint(x: x, y: y)) }
+            p.lineWidth = 2
+            p.lineCapStyle = .round
+            p.lineJoinStyle = .round
+            NSColor(state.color).setStroke()
+            p.stroke()
+            return true
+        }
+        img.accessibilityDescription = "LLM \(state.badge)"
+        return img
+    }
+
+    @objc private func statusClicked() {
+        let e = NSApp.currentEvent
+        if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true {
+            statusItem.menu = makeMenu()
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        } else {
+            togglePanel()
+        }
+    }
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector?, to m: NSMenu, on: Bool = false, value: Any? = nil) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.state = on ? .on : .off
+            item.representedObject = value
+            m.addItem(item)
+        }
+        if let tag = store.update {
+            add("새 버전 \(tag) 받기", #selector(openReleases), to: menu)
+            menu.addItem(.separator())
+        }
+        add(panel.isVisible ? "위젯 숨기기" : "위젯 보이기", #selector(togglePanel), to: menu)
+        let models = NSMenu()
+        let llm = store.node.llm
+        for m in llm.installed {
+            add("\(m.name)  \(m.sizeText)", #selector(pickModel), to: models, on: llm.isLoaded(m), value: m.id)
+        }
+        if models.items.isEmpty { add("설치된 모델 없음", nil, to: models) }
+        add("모델 변경", nil, to: menu)
+        menu.items.last?.submenu = models
+        add("모델 내리기", #selector(unload), to: menu)
+        menu.addItem(.separator())
+        add("로그인할 때 함께 실행", #selector(toggleLogin), to: menu, on: LoginItem.isOn)
+        add("설정…", #selector(openSettings), to: menu)
+        add("종료", #selector(quit), to: menu)
+        return menu
+    }
+
+    @objc private func pickModel(_ item: NSMenuItem) {
+        if let m = store.node.llm.installed.first(where: { $0.id == item.representedObject as? String }) { store.pick(m) }
+    }
+
+    @objc private func unload() { store.unloadAll() }
+    @objc private func openReleases() { NSWorkspace.shared.open(Version.releases) }
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    @objc private func toggleLogin() {
+        guard let message = LoginItem.set(!LoginItem.isOn) else { return }
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.runModal()
+    }
+
+    @objc private func openSettings() {
+        if settings == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
+            w.title = "Nody Pulse 설정"
+            w.styleMask = [.titled, .closable]
+            w.isReleasedWhenClosed = false
+            w.center()
+            settings = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settings?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: 위젯 창
+
+    private func makePanel() {
+        let hosting = NSHostingView(rootView: WidgetView(
+            store: store,
+            onPin: { [weak self] in self?.applyPin() },
+            onHide: { [weak self] in self?.togglePanel() }
+        ))
+        panel = NSPanel(
+            contentRect: NSRect(origin: .zero, size: hosting.fittingSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = hosting
+        applyPin()
+
+        topLeft = savedTopLeft() ?? {
+            let f = NSScreen.main?.visibleFrame ?? .zero
+            return NSPoint(x: f.maxX - panel.frame.width - 20, y: f.maxY - 20)
+        }()
+        panel.setFrameTopLeftPoint(topLeft)
+        lastSize = panel.frame.size
+        panel.delegate = self
+    }
+
+    /// 저장된 위치가 지금 연결된 화면 안일 때만 쓴다.
+    private func savedTopLeft() -> NSPoint? {
+        guard let raw = UserDefaults.standard.string(forKey: Key.topLeft) else { return nil }
+        let p = NSPointFromString(raw)
+        return NSScreen.screens.contains { $0.frame.contains(NSPoint(x: p.x + 40, y: p.y - 20)) } ? p : nil
+    }
+
+    private func applyPin() { panel.level = store.pinned ? .floating : .normal }
+
+    func windowDidResize(_ notification: Notification) {
+        guard notification.object as? NSWindow === panel else { return }
+        lastSize = panel.frame.size
+        panel.setFrameTopLeftPoint(topLeft)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        // 높이가 바뀌면서 따라온 이동은 사용자가 옮긴 것이 아니다.
+        guard notification.object as? NSWindow === panel, panel.frame.size == lastSize else { return }
+        let now = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
+        guard now != topLeft else { return }
+        topLeft = now
+        UserDefaults.standard.set(NSStringFromPoint(now), forKey: Key.topLeft)
+    }
+
+    @objc private func togglePanel() {
+        store.isVisible = !panel.isVisible
+        if panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            panel.orderFront(nil)
+            Task { await store.refreshLlm(force: true) }
+        }
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}

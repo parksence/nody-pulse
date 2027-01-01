@@ -1,293 +1,603 @@
-use crate::model::{InstalledModel, LlmSnapshot, LlmState};
-use serde::Deserialize;
-use std::time::Duration;
+//! 로컬 LLM 서버 네 종류의 상태를 모으고, Ollama와 LM Studio의 모델을 올리고 내린다.
 
-/// 단일 Keep-Alive HTTP 에이전트로 로컬 LLM(Ollama / LM Studio)을 초저지연 조회·제어한다.
-pub struct LlmClient {
-    agent: ureq::Agent,
-    slow_agent: ureq::Agent,
+use crate::config::AppConfig;
+use crate::model::{AdaptiveBackoff, InstalledModel, LlmSnapshot, LlmState, LoadedModel, Provider};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Endpoints {
+    pub ollama: String,
+    pub lm_studio: String,
+    pub lm_studio_token: String,
+    pub llama_cpp: String,
+    pub vllm: String,
 }
 
-impl Default for LlmClient {
+impl From<&AppConfig> for Endpoints {
+    fn from(c: &AppConfig) -> Self {
+        Self {
+            ollama: c.ollama_url.clone(),
+            lm_studio: c.lm_studio_url.clone(),
+            lm_studio_token: c.lm_studio_token.clone(),
+            llama_cpp: c.llama_cpp_url.clone(),
+            vllm: c.vllm_url.clone(),
+        }
+    }
+}
+
+impl Endpoints {
+    fn base(&self, p: Provider) -> &str {
+        match p {
+            Provider::Ollama => &self.ollama,
+            Provider::LmStudio => &self.lm_studio,
+            Provider::LlamaCpp => &self.llama_cpp,
+            Provider::Vllm => &self.vllm,
+        }
+        .trim()
+        .trim_end_matches('/')
+    }
+}
+
+/// 서버 하나에서 읽은 결과.
+#[derive(Debug, Default, PartialEq)]
+struct ServerStatus {
+    installed: Vec<InstalledModel>,
+    loaded: Vec<LoadedModel>,
+}
+
+/// 상태 조회기. 꺼져 있는 서버는 서버별 백오프에 따라 드물게 확인한다.
+pub struct LlmMonitor {
+    agent: ureq::Agent,
+    slots: Vec<(Provider, AdaptiveBackoff, Option<Instant>)>,
+}
+
+impl Default for LlmMonitor {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl LlmClient {
+impl LlmMonitor {
     pub fn new() -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_millis(180))
-            .timeout_read(Duration::from_millis(600))
+            .timeout_read(Duration::from_millis(900))
             .timeout_write(Duration::from_millis(400))
             .build();
-        let slow_agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(500))
-            .timeout_read(Duration::from_secs(90))
-            .timeout_write(Duration::from_secs(5))
-            .build();
-        Self { agent, slow_agent }
+        let slots = Provider::ALL.map(|p| (p, AdaptiveBackoff::new(1_500, 20_000), None)).to_vec();
+        Self { agent, slots }
     }
 
-    pub fn poll_local(&self, ollama_url: &str, lm_studio_url: &str, vram_total_mb: u64) -> LlmSnapshot {
-        if let Some(snap) = self.poll_ollama(ollama_url, vram_total_mb) {
-            return snap;
-        }
-        if !lm_studio_url.trim().is_empty() {
-            if let Some(snap) = self.poll_lm_studio(lm_studio_url, vram_total_mb) {
-                return snap;
+    pub fn poll(&mut self, ep: &Endpoints, vram_total_mb: u64, force: bool) -> LlmSnapshot {
+        let mut online = Vec::new();
+        for (provider, backoff, offline_since) in &mut self.slots {
+            if ep.base(*provider).is_empty() {
+                continue;
             }
-        }
-        LlmSnapshot {
-            vram_total_mb,
-            ..LlmSnapshot::default()
-        }
-    }
-
-    pub fn poll_ollama(&self, base_url: &str, vram_total_mb: u64) -> Option<LlmSnapshot> {
-        let base = base_url.trim_end_matches('/');
-        let ps_resp = self.agent.get(&format!("{base}/api/ps")).call().ok()?;
-        let ps: OllamaPsResponse = ps_resp.into_json().ok()?;
-
-        let mut installed = Vec::new();
-        if let Ok(tags_resp) = self.agent.get(&format!("{base}/api/tags")).call() {
-            if let Ok(tags) = tags_resp.into_json::<OllamaTagsResponse>() {
-                installed = parse_ollama_tags(tags);
+            let waiting = offline_since.is_some_and(|t| t.elapsed() < Duration::from_millis(backoff.next_delay_ms()));
+            if waiting && !force {
+                continue;
             }
-        }
-
-        let (state, active_model, vram_used_mb, ttl_label) = if let Some(first) = ps.models.first() {
-            let vram = first.size_vram.unwrap_or(first.size.unwrap_or(0)) / 1_048_576;
-            let ttl = first
-                .expires_at
-                .as_deref()
-                .map(format_expiry_hint)
-                .unwrap_or_else(|| "Active".to_string());
-            (LlmState::Loaded, Some(first.name.clone()), vram, ttl)
-        } else {
-            (
-                LlmState::Idle,
-                None,
-                0,
-                if installed.is_empty() {
-                    "설치 모델 없음".to_string()
-                } else {
-                    format!("설치 {}개 대기", installed.len())
-                },
-            )
-        };
-
-        Some(LlmSnapshot {
-            provider: "OLLAMA".to_string(),
-            endpoint_label: "LOCAL LLM · OLLAMA (:11434)".to_string(),
-            state,
-            active_model,
-            vram_used_mb,
-            vram_total_mb,
-            ttl_label,
-            installed,
-        })
-    }
-
-    pub fn poll_lm_studio(&self, base_url: &str, vram_total_mb: u64) -> Option<LlmSnapshot> {
-        let base = base_url.trim_end_matches('/');
-        // /v1/models는 로드되지 않은 모델까지 돌려주므로 상태가 들어 있는 네이티브 API를 쓴다.
-        let resp = self.agent.get(&format!("{base}/api/v0/models")).call().ok()?;
-        let body: LmStudioModelsResponse = resp.into_json().ok()?;
-        let (installed, active_model) = parse_lm_studio_models(body);
-        let state = if active_model.is_some() {
-            LlmState::Loaded
-        } else {
-            LlmState::Idle
-        };
-        Some(LlmSnapshot {
-            provider: "LMSTUDIO".to_string(),
-            endpoint_label: "LOCAL LLM · LM STUDIO (:1234)".to_string(),
-            state,
-            active_model,
-            vram_used_mb: 0,
-            vram_total_mb,
-            ttl_label: "API Ready".to_string(),
-            installed,
-        })
-    }
-
-    /// 현재 메모리에 올라온 Ollama 모델을 즉시 언로드해 VRAM을 회수한다 (`keep_alive: 0`).
-    pub fn unload_ollama_model(&self, base_url: &str, model: &str) -> Result<(), String> {
-        let base = base_url.trim_end_matches('/');
-        let payload = serde_json::json!({
-            "model": model,
-            "prompt": "",
-            "keep_alive": 0
-        });
-        self.slow_agent
-            .post(&format!("{base}/api/generate"))
-            .send_json(payload)
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    /// 선택한 설치 모델을 VRAM에 예열 로드한다. auto_swap=true면 기존 로드 모델을 먼저 언로드해 OOM을 방지한다.
-    pub fn load_ollama_model(
-        &self,
-        base_url: &str,
-        target_model: &str,
-        current_model: Option<&str>,
-        auto_swap: bool,
-        keep_alive: &str,
-    ) -> Result<(), String> {
-        if auto_swap {
-            if let Some(cur) = current_model {
-                if cur != target_model {
-                    let _ = self.unload_ollama_model(base_url, cur);
+            match read_server(&self.agent, ep, *provider) {
+                Some(status) => {
+                    backoff.on_success();
+                    *offline_since = None;
+                    online.push((*provider, status));
+                }
+                None => {
+                    backoff.on_failure();
+                    *offline_since = Some(Instant::now());
                 }
             }
         }
-        let base = base_url.trim_end_matches('/');
-        let payload = serde_json::json!({
-            "model": target_model,
-            "prompt": "",
-            "stream": false,
-            "keep_alive": keep_alive
-        });
-        self.slow_agent
-            .post(&format!("{base}/api/generate"))
-            .send_json(payload)
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        merge(online, vram_total_mb)
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct OllamaPsResponse {
-    #[serde(default)]
-    models: Vec<OllamaRunningModel>,
+fn read_server(agent: &ureq::Agent, ep: &Endpoints, p: Provider) -> Option<ServerStatus> {
+    let base = ep.base(p);
+    match p {
+        Provider::Ollama => {
+            let ps: OllamaPs = get_json(agent, &format!("{base}/api/ps"), "")?;
+            let tags: OllamaTags = get_json(agent, &format!("{base}/api/tags"), "").unwrap_or_default();
+            Some(from_ollama(ps, tags))
+        }
+        Provider::LmStudio => {
+            let token = &ep.lm_studio_token;
+            if let Some(v1) = get_json::<LmV1>(agent, &format!("{base}/api/v1/models"), token) {
+                return Some(from_lm_v1(v1));
+            }
+            // 0.4 이전 버전은 상태만 볼 수 있다.
+            get_json::<LmV0>(agent, &format!("{base}/api/v0/models"), token).map(from_lm_v0)
+        }
+        Provider::LlamaCpp | Provider::Vllm => {
+            let list: OpenAiModels = get_json(agent, &format!("{base}/v1/models"), "")?;
+            from_openai(list, p)
+        }
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct OllamaRunningModel {
+fn merge(online: Vec<(Provider, ServerStatus)>, vram_total_mb: u64) -> LlmSnapshot {
+    let Some((first, _)) = online.first() else {
+        return LlmSnapshot { vram_total_mb, ..Default::default() };
+    };
+    let labels: Vec<&str> = online.iter().map(|(p, _)| p.label()).collect();
+    // 서버가 셋 이상이면 한 줄에 들어가도록 앞머리를 뺀다.
+    let prefix = if labels.len() > 2 { "" } else { "LOCAL LLM · " };
+    let labels = labels.join(" + ");
+    let first = first.label().to_string();
+
+    let (mut installed, mut loaded) = (Vec::new(), Vec::new());
+    for (_, s) in online {
+        installed.extend(s.installed);
+        loaded.extend(s.loaded);
+    }
+    let active = loaded.first();
+    LlmSnapshot {
+        provider: active.map(|l: &LoadedModel| l.provider.label().to_string()).unwrap_or(first),
+        endpoint_label: format!("{prefix}{labels}"),
+        state: if active.is_some() { LlmState::Loaded } else { LlmState::Idle },
+        active_model: active.map(|l| l.name.clone()),
+        vram_used_mb: loaded.iter().map(|l| l.vram_mb).sum(),
+        vram_total_mb,
+        ttl_label: match active {
+            Some(l) => l.ttl_label.clone(),
+            None if installed.is_empty() => "설치 모델 없음".to_string(),
+            None => format!("설치 {}개 대기", installed.len()),
+        },
+        installed,
+        loaded,
+    }
+}
+
+/// 모델을 올리고 내리는 쪽. 오래 걸리므로 조회와 다른 스레드에서 쓴다.
+pub struct LlmControl {
+    agent: ureq::Agent,
+}
+
+impl Default for LlmControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LlmControl {
+    pub fn new() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(1))
+            .timeout_read(Duration::from_secs(300))
+            .timeout_write(Duration::from_secs(5))
+            .build();
+        Self { agent }
+    }
+
+    /// `replace`에 든 모델을 먼저 내린 뒤 새 모델을 올린다.
+    pub fn load(
+        &self,
+        ep: &Endpoints,
+        provider: Provider,
+        model: &str,
+        replace: &[LoadedModel],
+        keep_alive: &str,
+    ) -> Result<(), String> {
+        if replace.iter().any(|l| l.provider == provider && l.name == model) && provider == Provider::LmStudio {
+            return Ok(()); // LM Studio는 같은 모델을 다시 요청하면 인스턴스가 하나 더 생긴다.
+        }
+        let others: Vec<_> = replace.iter().filter(|l| !(l.provider == provider && l.name == model)).cloned().collect();
+        self.unload(ep, &others)?;
+        let base = ep.base(provider);
+        match provider {
+            Provider::Ollama => self.post(
+                &format!("{base}/api/generate"),
+                "",
+                serde_json::json!({"model": model, "prompt": "", "stream": false, "keep_alive": keep_alive}),
+            ),
+            Provider::LmStudio => self.post(
+                &format!("{base}/api/v1/models/load"),
+                &ep.lm_studio_token,
+                serde_json::json!({"model": model}),
+            ),
+            p => Err(format!("{}는 실행 중에 모델을 바꿀 수 없습니다", p.label())),
+        }
+    }
+
+    /// 실행 중에 내릴 수 없는 llama.cpp·vLLM 모델은 건너뛴다.
+    pub fn unload(&self, ep: &Endpoints, loaded: &[LoadedModel]) -> Result<(), String> {
+        for l in loaded {
+            let base = ep.base(l.provider);
+            let result = match l.provider {
+                Provider::Ollama => self.post(
+                    &format!("{base}/api/generate"),
+                    "",
+                    serde_json::json!({"model": l.instance_id, "prompt": "", "stream": false, "keep_alive": 0}),
+                ),
+                Provider::LmStudio => self.post(
+                    &format!("{base}/api/v1/models/unload"),
+                    &ep.lm_studio_token,
+                    serde_json::json!({"instance_id": l.instance_id}),
+                ),
+                Provider::LlamaCpp | Provider::Vllm => Ok(()),
+            };
+            result.map_err(|e| format!("{} 언로드 실패: {e}", l.name))?;
+        }
+        Ok(())
+    }
+
+    /// JSON을 보내고, 실패하면 서버가 알려 준 이유를 돌려준다.
+    pub fn post(&self, url: &str, token: &str, body: serde_json::Value) -> Result<(), String> {
+        with_token(self.agent.post(url), token).send_json(body).map(drop).map_err(error_text)
+    }
+}
+
+fn with_token(req: ureq::Request, token: &str) -> ureq::Request {
+    if token.is_empty() {
+        req
+    } else {
+        req.set("Authorization", &format!("Bearer {token}"))
+    }
+}
+
+fn get_json<T: DeserializeOwned>(agent: &ureq::Agent, url: &str, token: &str) -> Option<T> {
+    with_token(agent.get(url), token).call().ok()?.into_json().ok()
+}
+
+pub fn error_text(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, resp) => {
+            let body: serde_json::Value = resp.into_json().unwrap_or_default();
+            let err = &body["error"];
+            err.as_str()
+                .or_else(|| err["message"].as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("HTTP {code}"))
+        }
+        ureq::Error::Transport(t) => match t.kind() {
+            ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns => "서버에 연결할 수 없습니다".to_string(),
+            _ => "서버 응답이 끊겼습니다".to_string(),
+        },
+    }
+}
+
+// ---- 서버별 응답 형식 ----
+
+#[derive(Deserialize)]
+struct OllamaPs {
+    #[serde(default)]
+    models: Vec<OllamaRunning>,
+}
+
+#[derive(Deserialize)]
+struct OllamaRunning {
     name: String,
     size: Option<u64>,
     size_vram: Option<u64>,
     expires_at: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OllamaTagsResponse {
+#[derive(Default, Deserialize)]
+struct OllamaTags {
     #[serde(default)]
-    models: Vec<OllamaTagModel>,
+    models: Vec<OllamaTag>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OllamaTagModel {
+#[derive(Deserialize)]
+struct OllamaTag {
     name: String,
     #[serde(default)]
     size: u64,
-    details: Option<OllamaTagDetails>,
+    details: Option<OllamaDetails>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OllamaTagDetails {
+#[derive(Deserialize)]
+struct OllamaDetails {
     quantization_level: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct LmStudioModelsResponse {
-    #[serde(default)]
-    data: Vec<LmStudioModel>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LmStudioModel {
-    id: String,
-    state: Option<String>,
-    quantization: Option<String>,
-}
-
-fn parse_lm_studio_models(resp: LmStudioModelsResponse) -> (Vec<InstalledModel>, Option<String>) {
-    let active = resp
-        .data
-        .iter()
-        .find(|m| m.state.as_deref() == Some("loaded"))
-        .map(|m| m.id.clone());
-    let installed = resp
-        .data
+fn from_ollama(ps: OllamaPs, tags: OllamaTags) -> ServerStatus {
+    let loaded = ps
+        .models
         .into_iter()
-        .map(|m| InstalledModel {
-            name: m.id,
-            size_bytes: 0,
-            quant: m.quantization.unwrap_or_else(|| "LOCAL".to_string()),
-            provider: "LM Studio".to_string(),
+        .map(|m| LoadedModel {
+            instance_id: m.name.clone(),
+            name: m.name,
+            provider: Provider::Ollama,
+            vram_mb: m.size_vram.or(m.size).unwrap_or(0) / 1_048_576,
+            ttl_label: m.expires_at.as_deref().map(expiry_hint).unwrap_or_default(),
         })
         .collect();
-    (installed, active)
-}
-
-fn parse_ollama_tags(resp: OllamaTagsResponse) -> Vec<InstalledModel> {
-    let mut out: Vec<InstalledModel> = resp
+    let mut installed: Vec<_> = tags
         .models
         .into_iter()
         .map(|m| InstalledModel {
             name: m.name,
             size_bytes: m.size,
-            quant: m
-                .details
-                .and_then(|d| d.quantization_level)
-                .unwrap_or_else(|| "LOCAL".to_string()),
-            provider: "Ollama".to_string(),
+            quant: m.details.and_then(|d| d.quantization_level).unwrap_or_default(),
+            provider: Provider::Ollama,
         })
         .collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    installed.sort_by(|a, b| a.name.cmp(&b.name));
+    ServerStatus { installed, loaded }
+}
+
+#[derive(Deserialize)]
+struct LmV1 {
+    models: Vec<LmV1Model>,
+}
+
+#[derive(Deserialize)]
+struct LmV1Model {
+    #[serde(rename = "type")]
+    kind: String,
+    key: String,
+    #[serde(default)]
+    size_bytes: u64,
+    quantization: Option<LmQuant>,
+    #[serde(default)]
+    loaded_instances: Vec<LmInstance>,
+}
+
+#[derive(Deserialize)]
+struct LmQuant {
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LmInstance {
+    id: String,
+}
+
+fn from_lm_v1(resp: LmV1) -> ServerStatus {
+    let mut out = ServerStatus::default();
+    for m in resp.models.into_iter().filter(|m| m.kind == "llm") {
+        out.loaded.extend(m.loaded_instances.into_iter().map(|i| LoadedModel {
+            name: m.key.clone(),
+            instance_id: i.id,
+            provider: Provider::LmStudio,
+            vram_mb: m.size_bytes / 1_048_576,
+            ttl_label: "LM Studio".to_string(),
+        }));
+        out.installed.push(InstalledModel {
+            name: m.key,
+            size_bytes: m.size_bytes,
+            quant: m.quantization.and_then(|q| q.name).unwrap_or_default(),
+            provider: Provider::LmStudio,
+        });
+    }
     out
 }
 
-fn format_expiry_hint(expires_at: &str) -> String {
+#[derive(Deserialize)]
+struct LmV0 {
+    data: Vec<LmV0Model>,
+}
+
+#[derive(Deserialize)]
+struct LmV0Model {
+    id: String,
+    state: Option<String>,
+}
+
+fn from_lm_v0(resp: LmV0) -> ServerStatus {
+    let loaded = resp
+        .data
+        .into_iter()
+        .filter(|m| m.state.as_deref() == Some("loaded"))
+        .map(|m| LoadedModel {
+            instance_id: m.id.clone(),
+            name: m.id,
+            provider: Provider::LmStudio,
+            vram_mb: 0,
+            ttl_label: "LM Studio".to_string(),
+        })
+        .collect();
+    ServerStatus { installed: Vec::new(), loaded }
+}
+
+#[derive(Deserialize)]
+struct OpenAiModels {
+    data: Vec<OpenAiModel>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiModel {
+    id: String,
+    #[serde(default)]
+    owned_by: String,
+    meta: Option<OpenAiMeta>,
+    /// llama.cpp 라우터 모드는 올라가지 않은 모델도 목록에 넣고 상태로 구분한다.
+    status: Option<RouterStatus>,
+}
+
+#[derive(Deserialize)]
+struct RouterStatus {
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct OpenAiMeta {
+    size: Option<u64>,
+}
+
+/// 8080·8000은 흔한 포트라, 응답한 서버가 정말 그 종류인지 `owned_by`로 확인한다.
+fn from_openai(list: OpenAiModels, p: Provider) -> Option<ServerStatus> {
+    let owner = match p {
+        Provider::LlamaCpp => "llamacpp",
+        _ => "vllm",
+    };
+    let loaded: Vec<_> = list
+        .data
+        .into_iter()
+        .filter(|m| m.owned_by == owner && m.status.as_ref().map_or(true, |s| s.value == "loaded"))
+        .map(|m| LoadedModel {
+            // llama.cpp는 기본 이름이 파일 경로라 마지막 부분만 보여 준다.
+            name: m.id.rsplit(['/', '\\']).next().unwrap_or(&m.id).trim_end_matches(".gguf").to_string(),
+            instance_id: m.id,
+            provider: p,
+            vram_mb: m.meta.and_then(|x| x.size).unwrap_or(0) / 1_048_576,
+            ttl_label: "상시 실행".to_string(),
+        })
+        .collect();
+    (!loaded.is_empty()).then_some(ServerStatus { installed: Vec::new(), loaded })
+}
+
+fn expiry_hint(expires_at: &str) -> String {
     if expires_at.starts_with("0001-") {
-        return "Pinned".to_string();
+        return "계속 유지".to_string();
     }
-    if let Some(t_idx) = expires_at.find('T') {
-        let time = &expires_at[t_idx + 1..];
-        if time.len() >= 5 {
-            return format!("~{}", &time[..5]);
-        }
-    }
-    "Loaded".to_string()
+    expires_at
+        .split_once('T')
+        .and_then(|(_, time)| time.get(..5))
+        .map(|t| format!("~{t}"))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn json<T: DeserializeOwned>(raw: &str) -> T {
+        serde_json::from_str(raw).unwrap()
+    }
+
+    /// 경로별로 정해 둔 응답을 돌려주고 받은 POST를 기록하는 서버.
+    fn fake_server(routes: &'static [(&'static str, u16, &'static str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut len, mut auth) = (String::new(), 0usize, String::new());
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let lower = line.to_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if let Some(v) = lower.strip_prefix("authorization:") {
+                        auth = v.trim().to_string();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let path = first.split(' ').nth(1).unwrap().to_string();
+                if first.starts_with("POST") {
+                    seen.lock().unwrap().push(format!("{path} {auth} {}", String::from_utf8(body).unwrap()));
+                }
+                let (code, reply) =
+                    routes.iter().find(|r| r.0 == path).map(|r| (r.1, r.2)).unwrap_or((404, "{}"));
+                let mut s = stream;
+                let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+            }
+        });
+        (url, log)
+    }
+
+    fn endpoints() -> Endpoints {
+        Endpoints {
+            ollama: String::new(),
+            lm_studio: String::new(),
+            lm_studio_token: String::new(),
+            llama_cpp: String::new(),
+            vllm: String::new(),
+        }
+    }
+
+    const OLLAMA: &[(&str, u16, &str)] = &[
+        ("/api/ps", 200, r#"{"models":[{"name":"a","size_vram":1073741824,"expires_at":"2027-01-01T14:45:00Z"},{"name":"b","size":2147483648}]}"#),
+        ("/api/tags", 200, r#"{"models":[{"name":"c","size":1},{"name":"a","size":9878424780,"details":{"quantization_level":"Q4_K_M"}}]}"#),
+        ("/api/generate", 200, "{}"),
+    ];
+    const LM: &[(&str, u16, &str)] = &[
+        ("/api/v1/models", 200, r#"{"models":[
+            {"type":"llm","key":"google/gemma","size_bytes":1048576,"quantization":{"name":"Q4_K_M"},"loaded_instances":[{"id":"gemma:2"}]},
+            {"type":"llm","key":"qwen","size_bytes":5,"quantization":null,"loaded_instances":[]},
+            {"type":"embedding","key":"nomic","size_bytes":5,"loaded_instances":[{"id":"nomic"}]}]}"#),
+        ("/api/v1/models/load", 200, "{}"),
+        ("/api/v1/models/unload", 200, "{}"),
+    ];
 
     #[test]
-    fn parses_ollama_tags_and_sorts() {
-        let raw = r#"{
-            "models": [
-                {"name": "qwen2.5-coder:14b", "size": 9878424780, "details": {"quantization_level": "Q4_K_M"}},
-                {"name": "gemma3:12b", "size": 8697308774, "details": {"quantization_level": "Q4_K_M"}}
-            ]
-        }"#;
-        let parsed: OllamaTagsResponse = serde_json::from_str(raw).unwrap();
-        let list = parse_ollama_tags(parsed);
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].name, "gemma3:12b");
-        assert_eq!(list[1].quant, "Q4_K_M");
-        assert_eq!(list[1].size_gb_str(), "9.2 GB");
+    fn merges_every_running_server() {
+        let ep = Endpoints { ollama: fake_server(OLLAMA).0, lm_studio: fake_server(LM).0, ..endpoints() };
+        let s = LlmMonitor::new().poll(&ep, 16384, true);
+        assert_eq!(s.endpoint_label, "LOCAL LLM · OLLAMA + LM STUDIO");
+        assert_eq!(s.active_title().as_deref(), Some("a +2"));
+        assert_eq!(s.vram_used_mb, 1024 + 2048 + 1);
+        assert_eq!(s.ttl_label, "~14:45");
+        let names: Vec<_> = s.installed.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["a", "c", "google/gemma", "qwen"]);
+        assert_eq!(s.installed[0].size_gb_str(), "9.2 GB");
     }
 
     #[test]
-    fn lm_studio_active_model_is_the_loaded_one() {
-        let raw = r#"{"data": [
-            {"id": "gemma-3-12b", "state": "not-loaded", "quantization": "Q4_K_M"},
-            {"id": "qwen3-8b", "state": "loaded", "quantization": "4bit"}
-        ]}"#;
-        let (installed, active) = parse_lm_studio_models(serde_json::from_str(raw).unwrap());
-        assert_eq!(installed.len(), 2);
-        assert_eq!(active.as_deref(), Some("qwen3-8b"));
+    fn swap_unloads_across_servers_first() {
+        let (ollama, ollama_log) = fake_server(OLLAMA);
+        let (lm_studio, lm_log) = fake_server(LM);
+        let ep = Endpoints { ollama, lm_studio, lm_studio_token: "t0k".into(), ..endpoints() };
+        let loaded = LlmMonitor::new().poll(&ep, 0, true).loaded;
+        LlmControl::new().load(&ep, Provider::LmStudio, "qwen", &loaded, "15m").unwrap();
+        assert_eq!(ollama_log.lock().unwrap().len(), 2);
+        let lm = lm_log.lock().unwrap();
+        assert_eq!(
+            *lm,
+            [
+                r#"/api/v1/models/unload bearer t0k {"instance_id":"gemma:2"}"#,
+                r#"/api/v1/models/load bearer t0k {"model":"qwen"}"#
+            ]
+        );
+    }
+
+    #[test]
+    fn load_failure_reports_server_reason() {
+        let (ollama, _) = fake_server(&[("/api/generate", 500, r#"{"error":"model requires more system memory"}"#)]);
+        let ep = Endpoints { ollama, ..endpoints() };
+        let err = LlmControl::new().load(&ep, Provider::Ollama, "big", &[], "15m").unwrap_err();
+        assert_eq!(err, "model requires more system memory");
+    }
+
+    #[test]
+    fn offline_server_is_not_retried_immediately() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let ep = Endpoints { ollama: format!("http://{port}"), ..endpoints() };
+        let mut m = LlmMonitor::new();
+        assert_eq!(m.poll(&ep, 0, false).state, LlmState::Offline);
+        let first = m.slots[0].2;
+        m.poll(&ep, 0, false);
+        assert_eq!(m.slots[0].2, first);
+        m.poll(&ep, 0, true);
+        assert_ne!(m.slots[0].2, first);
+    }
+
+    #[test]
+    fn identifies_llama_cpp_and_ignores_other_services() {
+        let raw = r#"{"data":[{"id":"../models/Llama-3.1-8B-Q4_K_M.gguf","owned_by":"llamacpp","meta":{"size":4912898304}}]}"#;
+        let s = from_openai(json(raw), Provider::LlamaCpp).unwrap();
+        assert_eq!((s.loaded[0].name.as_str(), s.loaded[0].vram_mb), ("Llama-3.1-8B-Q4_K_M", 4685));
+        assert_eq!(from_openai(json(raw), Provider::Vllm), None);
+    }
+
+    #[test]
+    fn old_lm_studio_shows_only_loaded_models() {
+        let s = from_lm_v0(json(r#"{"data":[{"id":"x","state":"not-loaded"},{"id":"y","state":"loaded"}]}"#));
+        assert_eq!(s.loaded.len(), 1);
+        assert_eq!(s.loaded[0].name, "y");
     }
 
     #[test]
     fn formats_expiry_hint() {
-        assert_eq!(format_expiry_hint("0001-01-01T00:00:00Z"), "Pinned");
-        assert_eq!(format_expiry_hint("2027-01-01T14:45:00.123Z"), "~14:45");
+        assert_eq!(expiry_hint("0001-01-01T00:00:00Z"), "계속 유지");
+        assert_eq!(expiry_hint("2027-01-01T14:45:00.123Z"), "~14:45");
     }
 }

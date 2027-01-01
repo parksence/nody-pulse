@@ -1,74 +1,186 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// Local Ollama HTTP endpoint (default: http://127.0.0.1:11434)
     pub ollama_url: String,
-    /// Optional local LM Studio HTTP endpoint (default: http://127.0.0.1:1234)
     pub lm_studio_url: String,
-    /// Optional remote M4 Mac mini nody-pulse-agent URL over Tailscale (e.g. "http://100.x.y.z:19434")
-    pub remote_agent_url: Option<String>,
-    /// Display name for the remote node tab
+    /// LM Studio에서 API 인증을 켰을 때만 필요하다.
+    pub lm_studio_token: String,
+    pub llama_cpp_url: String,
+    pub vllm_url: String,
+    /// 원격 nody-pulse-agent 주소 (예: "http://100.x.y.z:19434"). 비우면 쓰지 않는다.
+    pub remote_agent_url: String,
+    /// 원격 에이전트의 NODY_PULSE_TOKEN과 같은 값
+    pub remote_agent_token: String,
     pub remote_node_name: String,
-    /// Unload current model before loading a new one to prevent VRAM OOM
+    /// 새 모델을 올리기 전에 기존 모델을 내린다
     pub auto_swap_unload: bool,
-    /// Keep-alive duration when warming up a selected model (e.g. "15m", "30m")
     pub keep_alive: String,
-    /// Hardware polling interval in ms when widget is visible
     pub hw_poll_visible_ms: u64,
-    /// Hardware polling interval in ms when hidden in tray only
     pub hw_poll_tray_ms: u64,
-    /// LLM status polling interval in ms when widget is visible
     pub llm_poll_visible_ms: u64,
-    /// Start widget pinned on top
     pub start_pinned: bool,
-    /// Start in compact mini mode
     pub start_compact: bool,
+    /// 화면 배율. 0이면 Windows 설정을 따른다 (예: 1.5)
+    pub ui_scale: f32,
+    pub alerts: bool,
+    pub gpu_temp_alert_c: u32,
+    pub vram_alert_pct: u32,
+    pub check_updates: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            ollama_url: "http://127.0.0.1:11434".to_string(),
-            lm_studio_url: "http://127.0.0.1:1234".to_string(),
-            remote_agent_url: None,
-            remote_node_name: "M4 Mac mini".to_string(),
+            ollama_url: "http://127.0.0.1:11434".into(),
+            lm_studio_url: "http://127.0.0.1:1234".into(),
+            lm_studio_token: String::new(),
+            llama_cpp_url: "http://127.0.0.1:8080".into(),
+            vllm_url: "http://127.0.0.1:8000".into(),
+            remote_agent_url: String::new(),
+            remote_agent_token: String::new(),
+            remote_node_name: "Mac mini".into(),
             auto_swap_unload: true,
-            keep_alive: "15m".to_string(),
+            keep_alive: "15m".into(),
             hw_poll_visible_ms: 2000,
             hw_poll_tray_ms: 5000,
             llm_poll_visible_ms: 3000,
             start_pinned: true,
             start_compact: false,
+            ui_scale: 0.0,
+            alerts: true,
+            gpu_temp_alert_c: 85,
+            vram_alert_pct: 95,
+            check_updates: true,
         }
     }
 }
 
 impl AppConfig {
     pub fn default_path() -> PathBuf {
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("nody-pulse.toml")))
-            .unwrap_or_else(|| PathBuf::from("nody-pulse.toml"))
+        beside_exe("nody-pulse.toml")
     }
 
-    pub fn load_or_create(path: &Path) -> Self {
-        if path.exists() {
-            // 오타가 있어도 사용자가 적어 둔 파일은 덮어쓰지 않고 이번 실행만 기본값을 쓴다.
-            return fs::read_to_string(path)
-                .ok()
-                .and_then(|raw| toml::from_str(raw.trim_start_matches('\u{feff}')).ok())
-                .unwrap_or_default();
+    pub fn has_remote(&self) -> bool {
+        !self.remote_agent_url.trim().is_empty()
+    }
+
+    /// 잘못 적은 값 때문에 쉬지 않고 조회하거나 화면이 사라지지 않게 범위를 제한한다.
+    fn clamped(mut self) -> Self {
+        for ms in [&mut self.hw_poll_visible_ms, &mut self.hw_poll_tray_ms, &mut self.llm_poll_visible_ms] {
+            *ms = (*ms).clamp(500, 60_000);
         }
-        let cfg = AppConfig::default();
-        if let Ok(rendered) = toml::to_string_pretty(&cfg) {
-            let header = "# Nody Pulse 설정 파일 (exe와 같은 폴더에 저장)\n# remote_agent_url = \"http://100.x.y.z:19434\"\n\n";
-            let _ = fs::write(path, format!("{header}{rendered}"));
+        self.ui_scale = if self.ui_scale > 0.0 { self.ui_scale.clamp(0.75, 4.0) } else { 0.0 };
+        self
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        toml::from_str::<Self>(raw.trim_start_matches('\u{feff}')).ok().map(Self::clamped)
+    }
+
+    /// 파일의 주석과 모르는 항목은 그대로 두고 값만 바꿔 저장한다.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let raw = fs::read_to_string(path).unwrap_or_default();
+        let mut doc = match raw.trim_start_matches('\u{feff}').parse::<toml_edit::DocumentMut>() {
+            Ok(doc) => doc,
+            Err(_) => {
+                // 읽을 수 없는 파일은 지우지 않고 옆에 남겨 둔다.
+                fs::copy(path, path.with_extension("toml.bak")).map_err(|e| e.to_string())?;
+                toml_edit::DocumentMut::new()
+            }
+        };
+        let values = toml_edit::ser::to_document(self).map_err(|e| e.to_string())?;
+        for (key, item) in values.iter() {
+            let Some(mut value) = item.as_value().cloned() else { continue };
+            match doc.get_mut(key).and_then(|i| i.as_value_mut()) {
+                Some(old) => {
+                    *value.decor_mut() = old.decor().clone();
+                    *old = value;
+                }
+                None => {
+                    doc.insert(key, toml_edit::Item::Value(value));
+                }
+            }
         }
-        cfg
+        fs::write(path, doc.to_string()).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Reload {
+    Unchanged,
+    Changed(Box<AppConfig>),
+    Broken,
+}
+
+/// 설정 파일을 읽고, 저장될 때마다 다시 읽는다.
+pub struct ConfigFile {
+    path: PathBuf,
+    seen: Option<(SystemTime, u64)>,
+}
+
+impl ConfigFile {
+    /// 파일이 없으면 기본값으로 만든다. 오타가 있으면 덮어쓰지 않고 기본값으로 실행한다.
+    pub fn open(path: PathBuf) -> (Self, AppConfig, bool) {
+        if !path.exists() {
+            let _ = fs::write(&path, "# Nody Pulse 설정. 저장하면 바로 반영됩니다.\n\n");
+            let _ = AppConfig::default().save(&path);
+        }
+        let parsed = fs::read_to_string(&path).ok().and_then(|raw| AppConfig::parse(&raw));
+        let ok = parsed.is_some() || !path.exists();
+        let seen = stamp(&path);
+        (Self { path, seen }, parsed.unwrap_or_default(), ok)
+    }
+
+    pub fn poll(&mut self) -> Reload {
+        let now = stamp(&self.path);
+        if now == self.seen || now.is_none() {
+            return Reload::Unchanged;
+        }
+        self.seen = now;
+        match fs::read_to_string(&self.path).ok().and_then(|raw| AppConfig::parse(&raw)) {
+            Some(cfg) => Reload::Changed(Box::new(cfg)),
+            None => Reload::Broken,
+        }
+    }
+}
+
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+fn beside_exe(name: &str) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(name)))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// 마지막 위젯 위치. 사용자가 고치는 설정 파일과 섞지 않으려고 따로 저장한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPos {
+    pub x: i32,
+    pub y: i32,
+}
+
+impl WindowPos {
+    pub fn default_path() -> PathBuf {
+        beside_exe("nody-pulse.state.toml")
+    }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        toml::from_str(&fs::read_to_string(path).ok()?).ok()
+    }
+
+    pub fn save(&self, path: &Path) {
+        if let Ok(raw) = toml::to_string(self) {
+            let _ = fs::write(path, raw);
+        }
     }
 }
 
@@ -76,24 +188,51 @@ impl AppConfig {
 mod tests {
     use super::*;
 
+    fn temp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("nody-pulse-{}-{name}.toml", std::process::id()));
+        let _ = fs::remove_file(&p);
+        p
+    }
+
     #[test]
-    fn default_config_roundtrip() {
-        let cfg = AppConfig::default();
-        let raw = toml::to_string_pretty(&cfg).unwrap();
-        let parsed: AppConfig = toml::from_str(&raw).unwrap();
-        assert_eq!(parsed.ollama_url, "http://127.0.0.1:11434");
-        assert!(parsed.auto_swap_unload);
-        assert_eq!(parsed.hw_poll_visible_ms, 2000);
+    fn creates_default_file_then_reloads_edits() {
+        let path = temp("reload");
+        let (mut file, cfg, ok) = ConfigFile::open(path.clone());
+        assert!(ok);
+        assert_eq!(cfg, AppConfig::default());
+        assert_eq!(file.poll(), Reload::Unchanged);
+        fs::write(&path, "ui_scale = 1.5\nhw_poll_visible_ms = 1\n").unwrap();
+        let Reload::Changed(cfg) = file.poll() else { panic!() };
+        assert_eq!((cfg.ui_scale, cfg.hw_poll_visible_ms), (1.5, 500));
+        fs::write(&path, "ui_scale = ").unwrap();
+        assert_eq!(file.poll(), Reload::Broken);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn broken_config_is_kept_on_disk() {
-        let path = std::env::temp_dir().join(format!("nody-pulse-test-{}.toml", std::process::id()));
+        let path = temp("broken");
         fs::write(&path, "remote_agent_url = \"http://oops").unwrap();
-        let cfg = AppConfig::load_or_create(&path);
-        let on_disk = fs::read_to_string(&path).unwrap();
-        fs::remove_file(&path).unwrap();
-        assert_eq!(cfg.remote_agent_url, None);
-        assert_eq!(on_disk, "remote_agent_url = \"http://oops");
+        let (_, cfg, ok) = ConfigFile::open(path.clone());
+        assert!(!ok);
+        assert_eq!(cfg, AppConfig::default());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "remote_agent_url = \"http://oops");
+        cfg.save(&path).unwrap();
+        let bak = path.with_extension("toml.bak");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "remote_agent_url = \"http://oops");
+        fs::remove_file(path).unwrap();
+        fs::remove_file(bak).unwrap();
+    }
+
+    #[test]
+    fn save_keeps_comments_and_unknown_keys() {
+        let path = temp("comments");
+        fs::write(&path, "# 내 메모\nkeep_alive = \"5m\" # 짧게\nmine = 1\n").unwrap();
+        let cfg = AppConfig { keep_alive: "30m".into(), ..Default::default() };
+        cfg.save(&path).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with("# 내 메모\nkeep_alive = \"30m\" # 짧게\nmine = 1\n"), "{raw}");
+        assert_eq!(AppConfig::parse(&raw).unwrap(), cfg);
+        fs::remove_file(path).unwrap();
     }
 }

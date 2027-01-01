@@ -1,95 +1,269 @@
-"""실제 Windows 세션에서 위젯을 띄워 클릭하고, 죽지 않는지와 모델 교체 순서를 확인한다.
+"""실제 Windows 세션에서 위젯을 띄워 클릭하고, 기능이 동작하는지와 죽지 않는지를 확인한다.
 
-사용법: python scripts/smoke_windows.py target/release/nody-pulse.exe out_dir
+사용법: python scripts/smoke_windows.py <exe가 있는 폴더> <캡처를 둘 폴더>
 """
 import ctypes
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
-import threading
+import tempfile
 import time
+import tomllib
+import winreg
 from ctypes import wintypes
 
 from PIL import ImageGrab
 
-import mock_ollama
+import mocks
 
 user32 = ctypes.windll.user32
-user32.FindWindowW.restype = wintypes.HWND
+for name in ("FindWindowW", "GetDlgItem"):
+    getattr(user32, name).restype = wintypes.HWND
+user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-WM_COMMAND, WM_LBUTTONDOWN = 0x0111, 0x0201
-CMD_TOGGLE_VIS, CMD_QUIT = 2001, 2099
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 
-exe, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])
+WM_SETTEXT, WM_COMMAND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_EXITSIZEMOVE = 0x0C, 0x111, 0x201, 0x20A, 0x232
+TOGGLE_VIS, AUTOSTART, SETTINGS, QUIT = 2001, 2008, 2009, 2099
+IDYES, IDNO = 6, 7
+W, H, TABS = 356, 374, 34
+
+bin_dir, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
-threading.Thread(target=mock_ollama.serve(11434).serve_forever, daemon=True).start()
-# 반투명 위젯 뒤로 다른 창이 비치지 않게 바탕화면만 남긴다.
+home = pathlib.Path(tempfile.mkdtemp())  # 설정 파일이 exe 옆에 생기므로 빈 폴더에서 실행한다.
+exe = shutil.copy(bin_dir / "nody-pulse.exe", home)
+config = home / "nody-pulse.toml"
 subprocess.run(["powershell", "-NoProfile", "-Command", "(New-Object -ComObject Shell.Application).MinimizeAll()"])
-time.sleep(1)
-proc = subprocess.Popen([str(exe)])
+
+ollama = mocks.Ollama(11434)
+agent_ollama = mocks.Ollama(21434, active=[])
+fake_agent = mocks.Agent(29434)
+proc = hwnd = None
 
 
-def wait(what, cond, timeout=15):
+def wait(what, cond, timeout=12):
     end = time.time() + timeout
     while time.time() < end:
-        if proc.poll() is not None:
+        if proc and proc.poll() is not None:
             sys.exit(f"FAIL: 위젯이 종료됨 (exit {proc.returncode:#x}) - {what}")
         if cond():
-            print("ok:", what)
+            print("ok:", what, flush=True)
             return
-        time.sleep(0.1)
+        time.sleep(0.05)
+    shot("fail")
     sys.exit(f"FAIL: 시간 초과 - {what}")
 
 
-def size():
+def start():
+    global proc, hwnd
+    proc = subprocess.Popen([exe])
+    wait("창 생성", lambda: user32.FindWindowW("NodyPulseNativeWidget", None))
+    hwnd = user32.FindWindowW("NodyPulseNativeWidget", None)
+    wait("창 표시", lambda: user32.IsWindowVisible(hwnd))
+
+
+def rect(h=None):
     r = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(r))
-    return r.right - r.left, r.bottom - r.top
+    user32.GetWindowRect(h or hwnd, ctypes.byref(r))
+    return r.left, r.top, r.right, r.bottom
+
+
+def size():
+    l, t, r, b = rect()
+    return r - l, b - t
 
 
 def click(x, y):
-    user32.PostMessageW(hwnd, WM_LBUTTONDOWN, 1, (y << 16) | x)
+    user32.PostMessageW(hwnd, WM_LBUTTONDOWN, 1, (int(y) << 16) | int(x))
+    time.sleep(0.25)
 
 
-def command(cmd):
-    user32.PostMessageW(hwnd, WM_COMMAND, cmd, 0)
+def command(cmd, h=None):
+    user32.PostMessageW(h or hwnd, WM_COMMAND, cmd, 0)
 
 
-def shot(name):
-    time.sleep(1)
-    r = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(r))
-    ImageGrab.grab((r.left, r.top, r.right, r.bottom)).save(out / f"{name}.png")
+def wheel_down(n):
+    for _ in range(n):
+        user32.PostMessageW(hwnd, WM_MOUSEWHEEL, (0x10000 - 120) << 16, 0)
+    time.sleep(0.3)
 
 
-wait("창 생성", lambda: user32.FindWindowW("NodyPulseNativeWidget", None))
-hwnd = user32.FindWindowW("NodyPulseNativeWidget", None)
-wait("상세 모드 크기", lambda: size() == (356, 348))
-time.sleep(3)
+def shot(name, h=None):
+    time.sleep(0.4)
+    ImageGrab.grab(rect(h)).save(out / f"{name}.png")
+
+
+def open_menu(top=46):
+    click(W - 62, top + 42)
+
+
+def row(i, top=46):
+    return 100, top + 57 + 30 + 14 + 32 * i
+
+
+def edit_config(**values):
+    raw = config.read_text("utf-8")
+    lines = [l for l in raw.splitlines() if l.split("=")[0].strip() not in values]
+    config.write_text("\n".join(lines + [f"{k} = {v}" for k, v in values.items()]) + "\n", "utf-8")
+
+
+def autostart():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+            return winreg.QueryValueEx(k, "NodyPulse")[0]
+    except FileNotFoundError:
+        return None
+
+
+def finish():
+    command(QUIT)
+    proc.wait(10)
+    assert proc.returncode == 0, f"비정상 종료 코드 {proc.returncode:#x}"
+    print("ok: 정상 종료", flush=True)
+
+
+# CI 가상 머신이 띄워 둔 시스템 안내 창이 반투명한 위젯 뒤로 비치지 않게 닫는다.
+while popup := user32.FindWindowW("#32770", "System Properties"):
+    user32.SendMessageW(popup, 0x0010, 0, 0)
+    time.sleep(0.2)
+
+# --- 모델 목록, 스크롤, 교체 ---
+start()
+wait("기본 크기", lambda: size() == (W, H))
+wait("기본 설정 파일 생성", lambda: config.exists() and "ollama_url" in config.read_text("utf-8"))
+time.sleep(9)  # 그래프가 그려질 만큼 기록을 쌓는다.
 shot("1-loaded")
-
-click(356 - 62, 46 + 42)  # 모델 변경 ▾
-time.sleep(1)
+open_menu()
 shot("2-menu")
-click(100, 46 + 57 + 30 + 14)  # 목록 첫 줄 (gemma3:12b)
-expected = [["unload", "qwen2.5-coder:14b"], ["load", "gemma3:12b"]]
-wait("기존 모델 언로드 후 새 모델 로드", lambda: mock_ollama.state["calls"] == expected)
+wheel_down(20)
+shot("3-menu-scrolled")
+click(*row(2))  # 8개 중 끝의 5개가 보이므로 셋째 줄은 phi4:14b
+wait("스크롤한 목록에서 교체", lambda: ollama.calls == [["unload", "qwen2.5-coder:14b"], ["load", "phi4:14b"]])
 time.sleep(1)
-shot("3-swapped")
 
-click(356 - 92, 19)  # Mini
-wait("미니 모드 크기", lambda: size() == (286, 222))
-shot("4-mini")
-click(286 - 92, 19)  # Full
-wait("상세 모드 복귀", lambda: size() == (356, 348))
+# --- 실패 이유 안내 ---
+open_menu()
+click(*row(0))
+wait("실패하는 모델 요청", lambda: ["load", "broken:70b"] in ollama.calls)
+shot("4-load-failed")
 
-command(CMD_TOGGLE_VIS)
+# --- 로드가 6초 걸리는 동안에도 다른 일이 멈추지 않는지: 설정 파일을 고쳐 배율을 바꾼다 ---
+time.sleep(1)
+open_menu()
+wheel_down(20)
+click(*row(4))
+wait("오래 걸리는 모델 요청", lambda: ["load", "slow:8b"] in ollama.calls)
+edit_config(ui_scale=1.5)
+wait("로드 중 설정 반영(배율 1.5)", lambda: size() == (W * 1.5, H * 1.5), timeout=4)
+r = rect()
+assert r[2] <= user32.GetSystemMetrics(0) and r[3] <= user32.GetSystemMetrics(1), f"커진 창이 화면을 벗어남 {r}"
+assert "slow:8b" not in ollama.active, "로드가 이미 끝나 검증이 되지 않음"
+shot("5-scale-150")
+edit_config(ui_scale=0)
+wait("배율 복귀", lambda: size() == (W, H))
+wait("오래 걸리는 모델 로드 완료", lambda: ollama.active == ["slow:8b"])
+
+# --- 미니 모드, 숨기기, 자동 실행 ---
+click(W - 92, 19)
+wait("미니 모드", lambda: size() == (286, 222))
+shot("6-mini")
+click(286 - 92, 19)
+wait("상세 모드 복귀", lambda: size() == (W, H))
+command(TOGGLE_VIS)
 wait("숨기기", lambda: not user32.IsWindowVisible(hwnd))
-command(CMD_TOGGLE_VIS)
+command(TOGGLE_VIS)
 wait("다시 보이기", lambda: user32.IsWindowVisible(hwnd))
+command(AUTOSTART)
+wait("자동 실행 등록", lambda: autostart() == f'"{exe}"')
+command(AUTOSTART)
+wait("자동 실행 해제", lambda: autostart() is None)
 
-# 위젯을 띄워 둔 채 20초 동안 쓴 CPU 시간. 윈도우 계측 단위가 약 15.6ms라 그보다 작으면 0으로 나온다.
+# --- 위치 기억 ---
+user32.SetWindowPos(hwnd, None, 140, 90, 0, 0, 0x0001 | 0x0004)
+user32.PostMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0)
+wait("위치 저장", lambda: (home / "nody-pulse.state.toml").exists())
+finish()
+start()
+wait("재실행 후 위치 복원", lambda: rect()[:2] == (140, 90))
+
+# --- LM Studio와 llama.cpp를 함께 인식하고 서버를 넘나들며 교체 ---
+lm, llama = mocks.LmStudio(1234), mocks.LlamaCpp(8080)
+ollama.calls.clear()
+command(TOGGLE_VIS)
+time.sleep(0.5)
+command(TOGGLE_VIS)  # 다시 보일 때 꺼져 있던 서버도 바로 확인한다.
+time.sleep(3)
+open_menu()
+wheel_down(20)
+shot("7-three-servers")
+click(*row(4))  # LM Studio 모델은 목록 끝에 있다.
+wait("LM Studio 모델로 교체", lambda: lm.calls == [["load", "zeta/lm-only-9b"]])
+assert ollama.calls == [["unload", "slow:8b"]], ollama.calls
+
+# --- 설정 창에서 원격 에이전트 연결 (실제 에이전트 실행 파일) ---
+env = dict(os.environ, OLLAMA_URL="http://127.0.0.1:21434", LM_STUDIO_URL="", LLAMA_CPP_URL="", VLLM_URL="")
+bad = subprocess.run([bin_dir / "nody-pulse-agent.exe"], env=dict(env, NODY_PULSE_BIND="0.0.0.0:39434"), capture_output=True, timeout=10)
+assert bad.returncode == 2, "토큰 없이 외부 주소를 열면 안 된다"
+env.update(NODY_PULSE_BIND="127.0.0.1:39434", NODY_PULSE_TOKEN=mocks.AGENT_TOKEN)
+agent = subprocess.Popen([bin_dir / "nody-pulse-agent.exe"], env=env)
+
+command(SETTINGS)
+wait("설정 창", lambda: user32.FindWindowW("NodyPulseSettings", None))
+dlg = user32.FindWindowW("NodyPulseSettings", None)
+time.sleep(0.5)
+
+
+def set_field(i, text):
+    user32.SendMessageW(user32.GetDlgItem(dlg, 100 + i), WM_SETTEXT, 0, ctypes.c_wchar_p(text))
+
+
+set_field(5, "Test PC")
+set_field(6, "127.0.0.1:39434")
+set_field(7, mocks.AGENT_TOKEN)
+shot("8-settings", dlg)
+command(1, dlg)
+wait("잘못된 주소 안내", lambda: user32.FindWindowW("#32770", "설정을 확인해 주세요"))
+command(2, user32.FindWindowW("#32770", "설정을 확인해 주세요"))
+time.sleep(0.3)
+set_field(6, "http://127.0.0.1:39434")
+command(1, dlg)
+wait("원격 탭 표시", lambda: size() == (W, H + TABS))
+saved = tomllib.loads(config.read_text("utf-8"))
+assert saved["remote_agent_url"] == "http://127.0.0.1:39434" and saved["ui_scale"] == 0, saved
+click(265, 59)
+time.sleep(3)
+shot("9-remote-agent")
+open_menu(46 + TABS)
+click(*row(1, 46 + TABS))
+wait("원격 장비의 모델 로드", lambda: agent_ollama.calls == [["load", "deepseek-r1:8b"]])
+
+# --- GPU 두 개, 온도 알림, VRAM 부족 확인 (가짜 에이전트) ---
+edit_config(remote_agent_url='"http://127.0.0.1:29434"', remote_node_name='"GPU Server"')
+time.sleep(12)
+shot("10-multi-gpu")
+click(290, 249)
+shot("11-second-gpu")
+WARN = "VRAM이 부족할 수 있습니다"
+for answer, expected in ((IDNO, []), (IDYES, [["/llm/load", "qwen3:32b"]])):
+    open_menu(46 + TABS)
+    click(*row(1, 46 + TABS))
+    wait("VRAM 부족 경고", lambda: user32.FindWindowW("#32770", WARN))
+    if answer == IDNO:
+        shot("12-vram-warning", user32.FindWindowW("#32770", WARN))
+    command(answer, user32.FindWindowW("#32770", WARN))
+    time.sleep(1)
+    assert fake_agent.calls == expected, fake_agent.calls
+print("ok: 경고에서 아니요는 취소, 예는 진행", flush=True)
+
+
+# --- 띄워 둔 채 쓰는 자원 ---
 def cpu_ms():
     t = [wintypes.FILETIME() for _ in range(4)]
     handle = wintypes.HANDLE(int(proc._handle))
@@ -97,12 +271,12 @@ def cpu_ms():
     return sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in t[2:]) / 1e4
 
 
+edit_config(remote_agent_url='""')
+wait("원격 해제", lambda: size() == (W, H))
 before = cpu_ms()
 time.sleep(20)
-after = cpu_ms()
-print(f"20초간 CPU 시간: {after - before:.0f} ms (시작부터 누적 {after:.0f} ms)")
-
-user32.PostMessageW(hwnd, WM_COMMAND, CMD_QUIT, 0)
-proc.wait(10)
-assert proc.returncode == 0, f"비정상 종료 코드 {proc.returncode:#x}"
+print(f"20초간 CPU 시간: {cpu_ms() - before:.0f} ms", flush=True)
+shot("13-final")
+agent.kill()
+finish()
 print("PASS")
