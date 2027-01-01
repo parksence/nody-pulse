@@ -1,10 +1,10 @@
 //! 위젯 창과 메시지 처리.
 
 use crate::platform::{self, Tray};
-use crate::renderer::{window_size, HitAction, PulseRenderer, UiFlags, MENU_ROWS};
+use crate::renderer::{window_size, HitAction, PulseRenderer, Sheet, UiFlags, SHEET_ROWS};
 use crate::settings;
-use crate::state::{ActiveNode, AppShared, Wake};
-use crate::worker;
+use crate::state::{device_id, ActiveNode, AppShared, Update, Wake};
+use crate::{updater, worker};
 use nody_pulse_core::config::{AppConfig, ConfigFile, WindowPos};
 use nody_pulse_core::model::InstalledModel;
 use nody_pulse_core::monitor::vram_shortage;
@@ -15,10 +15,10 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -54,6 +54,8 @@ const CMD_OPEN_CONFIG: usize = 2007;
 const CMD_AUTOSTART: usize = 2008;
 const CMD_SETTINGS: usize = 2009;
 const CMD_UPDATE: usize = 2010;
+const CMD_CHECK_UPDATE: usize = 2011;
+const CMD_COPY_CODE: usize = 2012;
 const CMD_QUIT: usize = 2099;
 const CMD_MODEL_BASE: usize = 3000;
 
@@ -91,20 +93,60 @@ fn scale_for(hwnd: HWND, cfg: &AppConfig) -> f32 {
     }
 }
 
+/// 이미 떠 있으면 false. 업데이트 직후에는 이전 프로세스가 끝날 때까지 잠깐 기다린다.
+unsafe fn acquire_single_instance(wait: bool) -> windows::core::Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(if wait { 15 } else { 0 });
+    loop {
+        // 핸들은 일부러 닫지 않는다. 프로세스가 끝날 때 함께 풀린다.
+        let mutex = CreateMutexW(None, false, w!("Local\\NodyPulseSingleInstance"))?;
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return Ok(true);
+        }
+        let _ = CloseHandle(mutex);
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn is_dark(cfg: &AppConfig) -> bool {
+    match cfg.theme.as_str() {
+        "light" => false,
+        "dark" => true,
+        _ => platform::system_dark(),
+    }
+}
+
+fn apply_theme(hwnd: HWND) {
+    let dark = with_app(|st| {
+        st.flags.dark = is_dark(&st.shared.config());
+        st.flags.dark
+    });
+    unsafe {
+        set_dwm(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE.0, dark.unwrap_or(false) as i32);
+        let _ = InvalidateRect(hwnd, None, false);
+    }
+}
+
 pub fn run() -> windows::core::Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-        let _mutex = CreateMutexW(None, false, w!("Local\\NodyPulseSingleInstance"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let has_arg = |name: &str| std::env::args().any(|a| a == name);
+        let updated = has_arg(platform::UPDATED_ARG);
+        if !acquire_single_instance(updated || has_arg(platform::RESTARTED_ARG))? {
             return Ok(());
         }
+        let exe = std::env::current_exe();
 
         let config_path = AppConfig::default_path();
         let (file, config, config_ok) = ConfigFile::open(config_path.clone());
         let (hw_tx, hw_rx) = mpsc::channel();
         let (llm_tx, llm_rx) = mpsc::channel();
-        let shared = AppShared::new(config, config_path, hw_tx, llm_tx);
+        let (remote_tx, remote_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let shared = AppShared::new(config, config_path, hw_tx, llm_tx, remote_tx, update_tx);
         let config = shared.config();
 
         let hinstance = GetModuleHandleW(None)?;
@@ -118,7 +160,7 @@ pub fn run() -> windows::core::Result<()> {
             ..Default::default()
         });
 
-        let flags = UiFlags { compact: config.start_compact, pinned: config.start_pinned, ..Default::default() };
+        let flags = UiFlags { compact: config.start_compact, pinned: config.start_pinned, lang: shared.lang(), ..Default::default() };
         let topmost = if flags.pinned { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
 
         // 저장된 위치가 지금 연결된 모니터 안일 때만 쓴다.
@@ -140,10 +182,8 @@ pub fn run() -> windows::core::Result<()> {
             None,
         )?;
 
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 242, LWA_ALPHA);
-        set_dwm(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE.0, 1);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         set_dwm(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE.0, DWMWCP_ROUND.0);
-        set_dwm(hwnd, DWMWA_SYSTEMBACKDROP_TYPE.0, 3); // DWMSBT_TRANSIENTWINDOW (Acrylic)
 
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let hotkey_ok = RegisterHotKey(hwnd, HOTKEY_TOGGLE, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, b'L' as u32).is_ok();
@@ -153,7 +193,7 @@ pub fn run() -> windows::core::Result<()> {
         let scale = scale_for(hwnd, &config);
         let state = WindowState {
             shared: Arc::clone(&shared),
-            renderer: PulseRenderer::new()?,
+            renderer: PulseRenderer::new(shared.lang())?,
             flags,
             tray,
             tray_models: Vec::new(),
@@ -163,6 +203,7 @@ pub fn run() -> windows::core::Result<()> {
         APP.with(|cell| *cell.borrow_mut() = Some(state));
         shared.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
 
+        apply_theme(hwnd);
         resize_widget(hwnd);
         if saved.is_none() {
             let (w, _) = window_rect_size(hwnd);
@@ -171,17 +212,24 @@ pub fn run() -> windows::core::Result<()> {
         }
 
         shared.wake(Wake::Now);
-        let (a, b, c) = (Arc::clone(&shared), Arc::clone(&shared), Arc::clone(&shared));
+        shared.sync_server();
+        let [a, b, c, d] = std::array::from_fn(|_| Arc::clone(&shared));
         let workers = [
             std::thread::spawn(move || worker::hardware_loop(a, hw_rx, file)),
             std::thread::spawn(move || worker::llm_loop(b, llm_rx)),
         ];
-        std::thread::spawn(move || worker::update_loop(c));
+        std::thread::spawn(move || worker::remote_loop(d, remote_rx));
+        std::thread::spawn(move || updater::run(c, update_rx));
+        let lang = shared.lang();
+        let t = lang.text();
+        if updated {
+            shared.balloon(t.update_done_title, lang.updated_to(env!("CARGO_PKG_VERSION")));
+        }
         if !config_ok {
-            shared.notice(ActiveNode::Local, "설정 파일에 오류가 있어 기본값으로 실행합니다");
+            shared.notice(ActiveNode::Local, t.config_err_default);
         }
         if !hotkey_ok {
-            shared.balloon("단축키", "Win+Shift+L을 다른 프로그램이 쓰고 있어 트레이 아이콘으로만 여닫을 수 있습니다.");
+            shared.balloon(t.hotkey_title, t.hotkey_taken);
         }
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -200,6 +248,16 @@ pub fn run() -> windows::core::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(1);
         while workers.iter().any(|w| !w.is_finished()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 받아 둔 새 버전은 그냥 종료할 때도 바꿔 두어, 다음에 켤 때 바로 쓰게 한다.
+        let installed = shared.staged().map(|s| updater::install(&s));
+        if let Some(Err(e)) = &installed {
+            let text = HSTRING::from(format!("{}\n\n{e}", shared.lang().text().update_apply_err));
+            MessageBoxW(None, &text, w!("Nody Pulse"), MB_OK | MB_ICONWARNING);
+        }
+        if let (true, Ok(exe)) = (shared.relaunch.load(Ordering::Relaxed), exe) {
+            updater::relaunch(&exe, matches!(installed, Some(Ok(()))));
         }
         Ok(())
     }
@@ -226,7 +284,10 @@ fn z_order(pinned: bool) -> HWND {
 
 fn resize_widget(hwnd: HWND) {
     let Some((w, h, pinned)) = with_app(|st| {
-        let (w, h) = window_size(st.flags.compact, st.shared.read().remote.is_some());
+        let (w, h) = {
+            let s = st.shared.read();
+            window_size(st.flags.compact, !s.remotes.is_empty(), s.update != Update::None)
+        };
         let px = |v: f32| (v * st.scale).round() as i32;
         (px(w), px(h), st.flags.pinned)
     }) else {
@@ -252,7 +313,7 @@ fn set_click_through(hwnd: HWND, locked: bool) {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let bit = WS_EX_TRANSPARENT.0 as i32;
         SetWindowLongW(hwnd, GWL_EXSTYLE, if locked { ex | bit } else { ex & !bit });
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), if locked { 188 } else { 242 }, LWA_ALPHA);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), if locked { 188 } else { 255 }, LWA_ALPHA);
     }
 }
 
@@ -285,18 +346,17 @@ fn pick_model(hwnd: HWND, model: InstalledModel) {
         let s = shared.read();
         let snap = &s.node(which).snap;
         // 원격 에이전트는 항상 기존 모델을 내리고 올린다.
-        let swaps = which == ActiveNode::Remote || shared.config().auto_swap_unload;
+        let swaps = which != ActiveNode::Local || shared.config().auto_swap_unload;
         let reclaim = if swaps { snap.llm.vram_used_mb } else { 0 };
         vram_shortage(model.size_bytes, snap.hw.vram_total_mb, snap.hw.vram_used_mb, reclaim)
     };
     if let Some((need, free)) = shortage {
+        let lang = shared.lang();
         let gb = |mb: u64| mb as f64 / 1024.0;
-        let text = HSTRING::from(format!(
-            "{}\n\n약 {:.1}GB가 필요한데 쓸 수 있는 VRAM은 {:.1}GB입니다.\n일부가 시스템 메모리로 넘어가 느려지거나 실패할 수 있습니다.\n\n그래도 올릴까요?",
-            model.name, gb(need), gb(free)
-        ));
+        let text = HSTRING::from(lang.vram_shortage_body(&model.name, gb(need), gb(free)));
+        let title = HSTRING::from(lang.text().vram_warn_title);
         let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST;
-        if unsafe { MessageBoxW(hwnd, &text, w!("VRAM이 부족할 수 있습니다"), style) } != IDYES {
+        if unsafe { MessageBoxW(hwnd, &text, &title, style) } != IDYES {
             return;
         }
     }
@@ -315,7 +375,7 @@ fn apply_action(hwnd: HWND, action: HitAction) {
             let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
         },
         HitAction::HideToTray => {
-            flags(|f| f.model_menu_open = false);
+            flags(|f| f.sheet = Sheet::None);
             toggle_visibility(hwnd);
         }
         HitAction::ToggleLock => {
@@ -328,7 +388,7 @@ fn apply_action(hwnd: HWND, action: HitAction) {
         }
         HitAction::ToggleCompact => flags(|f| {
             f.compact = !f.compact;
-            f.model_menu_open = false;
+            f.sheet = Sheet::None;
         }),
         HitAction::TogglePin => flags(|f| f.pinned = !f.pinned),
         HitAction::NextGpu => flags(|f| f.gpu_index += 1),
@@ -336,16 +396,16 @@ fn apply_action(hwnd: HWND, action: HitAction) {
             with_app(|st| {
                 st.flags.active_node = n;
                 st.flags.gpu_index = 0;
-                st.flags.model_menu_open = false;
+                st.flags.sheet = Sheet::None;
             });
             resize_widget(hwnd);
         }
-        HitAction::ToggleModelMenu => flags(|f| {
-            f.model_menu_open = !f.model_menu_open;
-            f.menu_offset = 0;
-        }),
+        HitAction::CloseSheet => flags(|f| f.sheet = Sheet::None),
+        HitAction::OpenModels => flags(|f| (f.sheet, f.sheet_offset) = (Sheet::Models, 0)),
+        // 간단히 보기에는 목록을 펼칠 자리가 없어 자세히 보기로 바꾼다.
+        HitAction::OpenDevices => flags(|f| (f.sheet, f.sheet_offset, f.compact) = (Sheet::Devices, 0, false)),
         HitAction::PickModel(model) => {
-            flags(|f| f.model_menu_open = false);
+            flags(|f| f.sheet = Sheet::None);
             pick_model(hwnd, model);
         }
         HitAction::UnloadModel => {
@@ -353,6 +413,9 @@ fn apply_action(hwnd: HWND, action: HitAction) {
                 worker::unload_models(&shared, which);
             }
         }
+        HitAction::OpenSettings => run_command(hwnd, CMD_SETTINGS),
+        HitAction::ApplyUpdate => run_command(hwnd, CMD_UPDATE),
+        HitAction::Nothing => {}
         HitAction::ToggleOllama => {
             if let Some(shared) = shared() {
                 worker::toggle_ollama(&shared);
@@ -363,15 +426,16 @@ fn apply_action(hwnd: HWND, action: HitAction) {
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     // 메뉴가 떠 있는 동안에도 wnd_proc가 돌기 때문에 필요한 값만 복사하고 바로 놓는다.
-    let Some((visible, flags, models, update)) = with_app(|st| {
+    let Some((visible, flags, models, update, sharing, lang)) = with_app(|st| {
         let s = st.shared.read();
         let llm = &s.node(st.flags.active_node).snap.llm;
         let models: Vec<_> = llm.installed.iter().map(|m| (m.clone(), llm.is_loaded(m))).collect();
         st.tray_models = models.iter().map(|(m, _)| m.clone()).collect();
-        (st.shared.is_visible(), st.flags.clone(), models, s.update.clone())
+        (st.shared.is_visible(), st.flags.clone(), models, s.update.clone(), st.shared.config().share, st.shared.lang())
     }) else {
         return;
     };
+    let t = lang.text();
     let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
     let Ok(menu) = CreatePopupMenu() else { return };
     let item = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -381,34 +445,42 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     };
 
-    if let Some(tag) = update {
-        item(MF_STRING, CMD_UPDATE, &format!("새 버전 {tag} 받기"));
+    match &update {
+        Update::None => {}
+        Update::Ready(tag) => item(MF_STRING, CMD_UPDATE, &lang.tray_restart_update(tag)),
+        Update::Manual(tag) => item(MF_STRING, CMD_UPDATE, &lang.tray_download_update(tag)),
+    }
+    if update != Update::None {
         line();
     }
-    item(MF_STRING, CMD_TOGGLE_VIS, if visible { "위젯 숨기기\tWin+Shift+L" } else { "위젯 보이기\tWin+Shift+L" });
-    item(checked(flags.compact), CMD_TOGGLE_COMPACT, "미니 위젯");
-    item(checked(flags.pinned), CMD_TOGGLE_PIN, "항상 위에 표시");
-    item(checked(flags.locked), CMD_TOGGLE_LOCK, "클릭 통과");
+    item(MF_STRING, CMD_TOGGLE_VIS, &format!("{}\tWin+Shift+L", if visible { t.hide_widget } else { t.show_widget }));
+    item(checked(flags.compact), CMD_TOGGLE_COMPACT, t.compact);
+    item(checked(flags.pinned), CMD_TOGGLE_PIN, t.pin);
+    item(checked(flags.locked), CMD_TOGGLE_LOCK, t.click_through);
     line();
 
     if let Ok(sub) = CreatePopupMenu() {
         if models.is_empty() {
-            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, w!("설치된 모델 없음"));
+            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(t.no_installed_models));
         }
         for (i, (m, loaded)) in models.iter().enumerate() {
             let text = HSTRING::from(format!("{}\t{}", m.name, m.size_gb_str()));
             let _ = AppendMenuW(sub, checked(*loaded), CMD_MODEL_BASE + i, &text);
         }
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("모델 변경"));
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(t.change_model));
     }
-    item(MF_STRING, CMD_UNLOAD_LLM, "모델 내리기");
-    item(MF_STRING, CMD_TOGGLE_OLLAMA, "Ollama 시작/중지");
+    item(MF_STRING, CMD_UNLOAD_LLM, t.unload_model);
+    item(MF_STRING, CMD_TOGGLE_OLLAMA, t.toggle_ollama);
     line();
-    item(checked(platform::autostart_enabled()), CMD_AUTOSTART, "Windows 시작 시 실행");
-    item(MF_STRING, CMD_SETTINGS, "설정…");
-    item(MF_STRING, CMD_OPEN_CONFIG, "설정 파일 열기");
+    item(checked(platform::autostart_enabled()), CMD_AUTOSTART, t.autostart_win);
+    if sharing {
+        item(MF_STRING, CMD_COPY_CODE, t.copy_pc_code);
+    }
+    item(MF_STRING, CMD_SETTINGS, t.settings_ellipsis);
+    item(MF_STRING, CMD_OPEN_CONFIG, t.open_config);
+    item(MF_STRING, CMD_CHECK_UPDATE, t.check_updates);
     line();
-    item(MF_STRING, CMD_QUIT, "종료");
+    item(MF_STRING, CMD_QUIT, t.quit);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -425,11 +497,31 @@ fn run_command(hwnd: HWND, id: usize) {
         CMD_TOGGLE_LOCK => apply_action(hwnd, HitAction::ToggleLock),
         CMD_UNLOAD_LLM => apply_action(hwnd, HitAction::UnloadModel),
         CMD_TOGGLE_OLLAMA => apply_action(hwnd, HitAction::ToggleOllama),
-        CMD_UPDATE => platform::open(nody_pulse_core::update::RELEASES_URL),
+        CMD_UPDATE => {
+            let Some(s) = shared() else { return };
+            if s.staged().is_some() {
+                s.relaunch.store(true, Ordering::Relaxed);
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            } else {
+                platform::open(nody_pulse_core::update::RELEASES_URL);
+            }
+        }
+        CMD_COPY_CODE => {
+            if let Some(s) = shared() {
+                settings::copy_code(&s, hwnd);
+            }
+        }
+        CMD_CHECK_UPDATE => {
+            if let Some(s) = shared() {
+                s.check_update();
+            }
+        }
         CMD_AUTOSTART => {
             if let Err(e) = platform::set_autostart(!platform::autostart_enabled()) {
                 if let Some(s) = shared() {
-                    s.balloon("자동 실행", e);
+                    s.balloon(s.lang().text().autostart_title, e);
                 }
             }
         }
@@ -479,12 +571,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_APP_CONFIG => {
             with_app(|st| {
                 st.scale = scale_for(hwnd, &st.shared.config());
-                if st.shared.read().remote.is_none() {
+                st.flags.lang = st.shared.lang();
+                let gone = match st.flags.active_node {
+                    ActiveNode::Local => false,
+                    ActiveNode::Remote(id) => st.shared.read().remotes.iter().all(|(d, _)| device_id(d) != id),
+                };
+                if gone {
                     st.flags.active_node = ActiveNode::Local;
+                    st.flags.sheet = Sheet::None;
                 }
             });
+            apply_theme(hwnd);
             resize_widget(hwnd);
         }
+        WM_SETTINGCHANGE => apply_theme(hwnd),
         WM_APP_REFRESH => {
             // 트레이 호출은 메시지를 다시 부를 수 있어 창 상태를 놓은 뒤에 한다.
             let info = with_app(|st| {
@@ -533,23 +633,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_MOUSEWHEEL => {
             let up = ((wparam.0 >> 16) & 0xFFFF) as i16 > 0;
             with_app(|st| {
-                if st.flags.model_menu_open {
-                    let len = st.shared.read().node(st.flags.active_node).snap.llm.installed.len();
-                    let at = st.flags.menu_offset;
-                    st.flags.menu_offset = if up { at.saturating_sub(1) } else { (at + 1).min(len.saturating_sub(MENU_ROWS)) };
-                }
+                let s = st.shared.read();
+                let len = st.flags.sheet.len(&s, st.flags.active_node);
+                let at = st.flags.sheet_offset;
+                st.flags.sheet_offset = if up { at.saturating_sub(1) } else { (at + 1).min(len.saturating_sub(SHEET_ROWS)) };
             });
             let _ = InvalidateRect(hwnd, None, false);
         }
         WM_LBUTTONDBLCLK | WM_LBUTTONDOWN => {
             let hit = with_app(|st| {
                 let (x, y) = mouse_pos(lparam, st.scale);
-                let outside = if st.flags.model_menu_open { HitAction::ToggleModelMenu } else { HitAction::DragHeader };
-                (y, st.renderer.hit_test(x, y).unwrap_or(outside))
+                (y, st.renderer.hit_test(x, y).unwrap_or(HitAction::DragHeader))
             });
             match hit {
                 Some((y, HitAction::DragHeader)) if msg == WM_LBUTTONDBLCLK => {
-                    if y <= 38.0 {
+                    if y <= 48.0 {
                         apply_action(hwnd, HitAction::ToggleCompact);
                     }
                 }

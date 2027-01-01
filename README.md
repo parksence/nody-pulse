@@ -5,11 +5,11 @@ WebView(Chromium) 없이 Windows와 macOS의 네이티브 API로만 그립니다
 
 <p>
   <img src="docs/windows.png" width="270" alt="Windows 상세 화면">
-  <img src="docs/windows-menu.png" width="270" alt="설치된 모델 변경 목록">
-  <img src="docs/macos.png" width="270" alt="macOS 화면">
+  <img src="docs/windows-menu.png" width="270" alt="다크 모드 모델 선택 목록">
+  <img src="docs/macos.png" width="270" alt="macOS 여러 장비 선택 화면">
 </p>
 
-CI의 Windows 환경(GPU 없음)에서 잰 값은 실행 파일 약 1.2MB, 메모리 약 26MB, 띄워 둔 채 20초 동안 CPU 31ms입니다.
+CI의 Windows 환경(GPU 없음)에서 잰 값은 실행 파일 약 1.3MB, 메모리 약 23~27MB, 띄워 둔 채 20초 동안 CPU 31ms입니다.
 제작 과정은 [블로그 글](https://blog.hjparkk.com/posts/nody-pulse-native-local-llm-monitor-widget/)에 정리했습니다.
 
 ## 기능
@@ -23,14 +23,19 @@ CI의 Windows 환경(GPU 없음)에서 잰 값은 실행 파일 약 1.2MB, 메�
 | llama.cpp·vLLM 상태 보기 | O | O |
 | 올리기 전 메모리 부족 경고 | O (VRAM) | O (통합 메모리) |
 | GPU 온도·VRAM 알림 | O | 미지원 |
-| 원격 장비 보기와 모델 교체 | O | O |
-| 로그인할 때 자동 실행, 위치 기억, 설정 창, 새 버전 안내 | O | O |
+| 여러 장비 함께 보기와 모델 교체 | O (Windows·macOS·Linux 조합 자유) | O (Windows·macOS·Linux 조합 자유) |
+| 설정에서 이 장비 공유 켜기 (연결 코드 복사) | O (내장) | O (앱 번들에 포함) |
+| 밝은·어두운 모드(시스템 자동 맞춤) | O | O |
+| 다국어 지원 (8개 언어, 시스템 언어 자동 맞춤) | O | O |
+| 앱 안에서 자동 업데이트 (체크섬 검증 후 재시작) | O | O |
+| 로그인할 때 자동 실행, 위치 기억, 설정 창 | O | O |
 
 - 모델을 고르면 지금 올라간 모델을 먼저 내리고 새 모델을 올립니다. 실패하면 서버가 알려 준 이유를 보여 줍니다.
 - LM Studio 모델 교체에는 0.4 이상이 필요합니다. 그보다 낮으면 상태만 보입니다.
 - llama.cpp와 vLLM은 서버를 켤 때 모델이 정해지므로 위젯에서 바꾸지 않습니다.
 - 메모리 부족 경고는 모델 파일 크기로 어림한 값입니다. 문맥 길이에 따라 실제 사용량은 달라집니다.
-- 꺼져 있는 LLM 서버는 조회 간격을 최대 20초까지 늘리고, Windows 위젯은 화면을 잠그면 수집을 멈춥니다.
+- 꺼져 있는 LLM 서버와 오프라인 장비는 조회 간격을 최대 20초까지 늘리고, Windows 위젯은 화면을 잠그면 수집을 멈춥니다.
+- 등록한 장비가 2~3대면 위젯 상단에 탭이 나란히 뜨고, 4대 이상이면 장비 선택 시트로 전환합니다.
 
 ## 실행
 
@@ -52,6 +57,10 @@ open dist/NodyPulse.app
 메뉴 막대 아이콘을 클릭하면 위젯을 숨기거나 띄우고, 오른쪽 클릭하면 메뉴가 열립니다.
 Releases의 `NodyPulse-macOS.zip`은 Apple 공증을 받지 않아 Gatekeeper가 막을 수 있습니다. 직접 빌드하는 방법을 권합니다.
 
+### 자동 업데이트
+
+새 버전이 나오면 백그라운드에서 실행 파일과 `SHA256SUMS.txt`를 받아 체크섬을 검증해 둡니다. 위젯 상단에 안내 배너가 뜨면 다시 시작 버튼 한 번으로 교체됩니다. 쓰기 권한이 없는 폴더에 있다면 수동 다운로드 링크를 안내합니다.
+
 ### 내려받은 파일 확인
 
 실행 파일에 코드 서명이 없어 Windows SmartScreen 경고가 뜰 수 있습니다. 대신 GitHub Actions가 이 저장소의 코드로 빌드했다는 증명과 체크섬을 함께 올립니다.
@@ -62,46 +71,50 @@ gh attestation verify nody-pulse.exe -R parksence/nody-pulse
 
 `SHA256SUMS.txt`의 값과 비교해도 됩니다. Windows에서는 `Get-FileHash nody-pulse.exe`로 구합니다.
 
-### 원격 에이전트 (선택)
+## 여러 장비 함께 보기 (Windows · macOS · Linux)
 
-다른 장비의 상태를 위젯에서 함께 보고 모델을 바꿀 때 씁니다. Windows용 `nody-pulse-agent.exe`와 Apple Silicon용 파일은 Releases에 있고, Linux는 직접 빌드합니다.
+Mac-Mac, Windows-Windows, Windows-Mac, Linux 서버 등 조합과 대수에 제한 없이 한 위젯에서 보고 모델을 바꿀 수 있습니다.
+
+### 위젯이 켜져 있는 Windows·macOS 장비 연결
+
+별도 에이전트를 띄울 필요 없이 앱 안에서 바로 공유할 수 있습니다.
+
+1. 보여 줄 장비의 위젯에서 설정을 열고, 이 PC 공유(또는 이 Mac 공유)를 켭니다.
+2. 자동으로 복사된 연결 코드(`nodypulse://토큰@주소:포트/이름`)를 볼 장비의 설정 창 '함께 볼 장비'에 붙여 넣고 추가합니다.
+
+Tailscale이 켜져 있으면 Tailscale 주소를 우선으로 만들고, 아니면 같은 공유기(사설망) 주소를 사용합니다.
+
+### 화면 없는 Linux 서버 등 (독립 에이전트)
+
+위젯을 띄울 수 없는 서버에서는 `nody-pulse-agent`에 `--share`만 붙여 실행합니다. 48자 토큰을 자동으로 만들어 저장하고 연결 코드를 바로 출력합니다.
 
 ```bash
 cargo build --release -p nody-pulse-agent
-export NODY_PULSE_TOKEN=$(openssl rand -hex 24)
-echo "$NODY_PULSE_TOKEN"   # 위젯 설정의 '원격 에이전트 토큰'에 같은 값을 넣는다
-NODY_PULSE_BIND=<Tailscale IP>:19434 ./target/release/nody-pulse-agent
+./target/release/nody-pulse-agent --share
 ```
 
-Windows PC에서는 PowerShell로 실행합니다.
+출력된 `nodypulse://...` 연결 코드를 위젯 설정에 붙여 넣으면 바로 등록됩니다.
 
-```powershell
-$env:NODY_PULSE_TOKEN = "<16자 이상의 임의 문자열>"
-$env:NODY_PULSE_BIND = "<Tailscale IP>:19434"
-.\nody-pulse-agent.exe
-```
-
-- 기본 주소는 `127.0.0.1:19434`라 밖에서 접속할 수 없습니다. 다른 주소로 열려면 16자 이상의 토큰이 꼭 있어야 하고, 없으면 실행되지 않습니다.
-- 통신은 암호화되지 않은 HTTP입니다. 인터넷에 직접 열지 말고 Tailscale 같은 사설망에서만 쓰세요.
-- 그 밖의 환경 변수: `NODY_PULSE_NAME`, `OLLAMA_URL`, `LM_STUDIO_URL`, `LM_API_TOKEN`, `LLAMA_CPP_URL`, `VLLM_URL`
-
-v0.1의 에이전트는 토큰을 지원하지 않습니다. 위젯과 에이전트를 함께 v0.2로 올려 주세요.
+- 공유 서버는 사설망(공유기 내부, Tailscale 등)에서 들어온 연결만 받으며, 브라우저 `Origin` 헤더가 붙은 요청은 차단합니다.
+- 외부 주소로 열려면 16자 이상의 토큰이 반드시 필요하고, 통신 자체는 HTTP이므로 인터넷에 직접 열지 말고 사설망 안에서만 쓰세요.
+- v0.2의 단일 원격 설정(`remote_agent_url` 등)은 실행 시 새 장비 목록 형식으로 자동 변환됩니다.
+- 그 밖의 환경 변수: `NODY_PULSE_BIND`, `NODY_PULSE_TOKEN`, `NODY_PULSE_NAME`, `OLLAMA_URL`, `LM_STUDIO_URL`, `LM_API_TOKEN`, `LLAMA_CPP_URL`, `VLLM_URL`
 
 ## 외부로 나가는 통신
 
-하루에 한 번 GitHub 릴리스 페이지에서 최신 버전 번호만 확인합니다. 사용 정보는 보내지 않으며, 설정에서 끌 수 있습니다.
-그 밖에는 설정에 적힌 LLM 서버와 에이전트 주소에만 접속합니다. 토큰은 설정 파일(Windows)과 UserDefaults(macOS)에 암호화하지 않고 저장합니다.
+주기적으로 GitHub 릴리스 페이지에서 최신 버전 번호를 확인하고, 새 버전이 있으면 릴리스 파일과 체크섬을 내려받습니다. 사용 정보는 보내지 않으며, 설정에서 자동 업데이트를 끌 수 있습니다.
+그 밖에는 설정에 적힌 LLM 서버와 등록한 장비 주소에만 접속합니다. 연결 코드와 토큰은 설정 파일(Windows)과 UserDefaults(macOS)에 평문으로 저장됩니다.
 
 ## 구조
 
-- `crates/core`: 설정, LLM 서버 클라이언트, 그래프 기록, 알림 판단
+- `crates/core`: 설정, 연결 코드, LLM 서버 클라이언트, 그래프 기록, 알림 판단, 업데이트 검증
 - `crates/telemetry`: 운영체제별 CPU·RAM·GPU 측정
-- `crates/win-widget`: Windows 위젯 (`nody-pulse.exe`)
-- `crates/agent`: 원격 장비용 HTTP 에이전트 (`nody-pulse-agent`)
-- `macos`: macOS 위젯 (`NodyPulse.app`)
+- `crates/agent`: 원격 장비 공유용 HTTP 서버 라이브러리 및 CLI (`nody-pulse-agent`)
+- `crates/win-widget`: Windows 위젯 (`nody-pulse.exe`, 공유 서버 내장)
+- `macos`: macOS 위젯 (`NodyPulse.app`, 공유 서버 번들 포함)
 - `scripts`: 모의 LLM 서버와 Windows 스모크 테스트
 
-CI는 Windows에서 실제 창을 띄워 클릭하고 캡처하며, macOS에서는 앱의 상태 관리와 화면을 모의 서버에 붙여 확인합니다.
+CI는 Windows에서 실제 창을 띄워 클릭·업데이트·공유 서버까지 확인하고 캡처하며, macOS에서는 앱의 상태 관리·공유 서버·업데이트·화면을 모의 서버에 붙여 확인합니다.
 
 ## 알려진 제한
 

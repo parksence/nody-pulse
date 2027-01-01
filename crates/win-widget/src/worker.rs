@@ -1,13 +1,13 @@
 //! 백그라운드 스레드. 측정, LLM 조회, 모델 교체를 따로 돌려서 로드가 길어져도 수치가 멈추지 않는다.
 
-use crate::platform;
-use crate::state::{ActiveNode, AppShared, Wake};
+use crate::state::{device_id, ActiveNode, AppShared, Wake};
 use nody_pulse_core::config::{ConfigFile, Reload};
+use nody_pulse_core::device::Device;
 use nody_pulse_core::llm::{Endpoints, LlmMonitor};
 use nody_pulse_core::model::{AdaptiveBackoff, InstalledModel, LlmState, NodeSnapshot};
-use nody_pulse_core::monitor::AlertTracker;
-use nody_pulse_core::update;
+use nody_pulse_core::monitor::{Alert, AlertTracker};
 use nody_pulse_telemetry::{self_ram_kb, Sampler};
+use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -42,14 +42,19 @@ pub fn hardware_loop(shared: Arc<AppShared>, rx: Receiver<Wake>, mut file: Confi
         match file.poll() {
             Reload::Unchanged => {}
             Reload::Changed(next) => shared.apply_config(*next),
-            Reload::Broken => shared.notice(ActiveNode::Local, "설정 파일에 오류가 있어 이전 설정을 유지합니다"),
+            Reload::Broken => shared.notice(ActiveNode::Local, shared.lang().text().config_err_keep),
         }
 
         let hw = sampler.sample();
         let cfg = shared.config();
+        let lang = shared.lang();
         if cfg.alerts {
             for a in alerts.check(&hw, cfg.gpu_temp_alert_c, cfg.vram_alert_pct) {
-                shared.balloon("이 PC", a.message());
+                let msg = match a {
+                    Alert::GpuHot { temp_c } => lang.gpu_hot(temp_c),
+                    Alert::VramFull { pct } => lang.vram_full(pct),
+                };
+                shared.balloon(lang.text().this_pc, msg);
             }
         }
         {
@@ -65,7 +70,6 @@ pub fn hardware_loop(shared: Arc<AppShared>, rx: Receiver<Wake>, mut file: Confi
 
 pub fn llm_loop(shared: Arc<AppShared>, rx: Receiver<Wake>) {
     let mut monitor = LlmMonitor::new();
-    let mut remote = RemotePoller::new();
     let mut force = true;
     loop {
         if !shared.is_locked() {
@@ -73,13 +77,42 @@ pub fn llm_loop(shared: Arc<AppShared>, rx: Receiver<Wake>) {
             let vram_total = shared.read().local.snap.hw.vram_total_mb.unwrap_or(0);
             let llm = monitor.poll(&Endpoints::from(&*cfg), vram_total, force);
             shared.write().local.set_llm(llm);
-            if cfg.has_remote() {
-                remote.poll(&shared, force);
-            }
             shared.repaint();
         }
         let ms = shared.config().llm_poll_visible_ms;
         let ms = if shared.is_visible() { ms } else { ms * 3 };
+        match wait(&rx, ms) {
+            Some(f) => force = f,
+            None => return,
+        }
+    }
+}
+
+/// 등록한 장비들을 동시에 조회한다. 꺼진 장비가 있어도 다른 장비나 이 PC의 조회는 늦어지지 않는다.
+pub fn remote_loop(shared: Arc<AppShared>, rx: Receiver<Wake>) {
+    let mut pollers: HashMap<u64, RemotePoller> = HashMap::new();
+    let mut force = true;
+    loop {
+        let devices: Vec<Device> = shared.read().remotes.iter().map(|(d, _)| d.clone()).collect();
+        if !shared.is_locked() && !devices.is_empty() {
+            pollers.retain(|id, _| devices.iter().any(|d| device_id(d) == *id));
+            for d in &devices {
+                pollers.entry(device_id(d)).or_insert_with(RemotePoller::new);
+            }
+            std::thread::scope(|scope| {
+                for (id, poller) in &mut pollers {
+                    let Some(d) = devices.iter().find(|d| device_id(d) == *id) else { continue };
+                    let shared = &*shared;
+                    scope.spawn(move || poller.poll(shared, d, force));
+                }
+            });
+        }
+        // 등록한 장비가 없으면 설정이 바뀔 때까지 깨어나지 않는다.
+        let ms = match (devices.is_empty(), shared.is_visible()) {
+            (true, _) => 24 * 60 * 60 * 1000,
+            (_, true) => shared.config().llm_poll_visible_ms,
+            (_, false) => shared.config().llm_poll_visible_ms * 3,
+        };
         match wait(&rx, ms) {
             Some(f) => force = f,
             None => return,
@@ -97,69 +130,61 @@ struct RemotePoller {
 impl RemotePoller {
     fn new() -> Self {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_millis(500))
+            .timeout_connect(Duration::from_millis(1500))
             .timeout_read(Duration::from_secs(4))
             .build();
         Self { agent, backoff: AdaptiveBackoff::new(1_500, 20_000), last: None, alerts: AlertTracker::default() }
     }
 
-    fn poll(&mut self, shared: &AppShared, force: bool) {
+    fn poll(&mut self, shared: &AppShared, device: &Device, force: bool) {
         let due = self.last.map_or(true, |t| t.elapsed() >= Duration::from_millis(self.backoff.next_delay_ms()));
         if !due && !force {
             return;
         }
         self.last = Some(Instant::now());
-        let cfg = shared.config();
         let started = Instant::now();
-        let url = format!("{}/metrics", cfg.remote_agent_url.trim().trim_end_matches('/'));
-        let mut req = self.agent.get(&url);
-        if !cfg.remote_agent_token.is_empty() {
-            req = req.set("Authorization", &format!("Bearer {}", cfg.remote_agent_token));
+        let mut req = self.agent.get(&device.url("/metrics"));
+        if !device.token.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", device.token));
         }
         let result = match req.call() {
-            Ok(r) => r.into_json::<NodeSnapshot>().map_err(|_| "응답을 해석할 수 없습니다".to_string()),
+            Ok(r) => r.into_json::<NodeSnapshot>().map_err(|_| shared.lang().text().bad_response.to_string()),
             Err(e) => Err(nody_pulse_core::llm::error_text(e)),
         };
-        let (mut snap, status) = match result {
+        let (mut snap, error) = match result {
             Ok(mut snap) => {
                 self.backoff.on_success();
-                let ms = started.elapsed().as_millis() as u32;
-                snap.latency_ms = Some(ms);
+                snap.latency_ms = Some(started.elapsed().as_millis() as u32);
                 snap.online = true;
-                (snap, Ok(ms))
+                (snap, None)
             }
             Err(reason) => {
                 self.backoff.on_failure();
-                (NodeSnapshot::remote_default(&cfg.remote_node_name), Err(reason))
+                (NodeSnapshot::remote_default(&device.name), Some(reason))
             }
         };
-        snap.name = cfg.remote_node_name.clone();
-        if let Err(reason) = &status {
-            snap.bridge_left = reason.clone();
-        }
-        if status.is_ok() && cfg.alerts {
+        snap.name = device.name.clone();
+        let cfg = shared.config();
+        let lang = shared.lang();
+        if error.is_none() && cfg.alerts {
             for a in self.alerts.check(&snap.hw, cfg.gpu_temp_alert_c, cfg.vram_alert_pct) {
-                shared.balloon(&snap.name, a.message());
+                let msg = match a {
+                    Alert::GpuHot { temp_c } => lang.gpu_hot(temp_c),
+                    Alert::VramFull { pct } => lang.vram_full(pct),
+                };
+                shared.balloon(&snap.name, msg);
             }
         }
-
-        let mut s = shared.write();
-        s.local.snap.bridge_status = match &status {
-            Ok(ms) => format!("{ms}ms"),
-            Err(_) => "연결 안 됨".to_string(),
-        };
-        s.local.snap.bridge_left = match &status {
-            Ok(_) => format!("{} 연결됨", snap.name),
-            Err(reason) => format!("{}: {reason}", snap.name),
-        };
-        if let Some(node) = s.remote.as_mut() {
-            if status.is_ok() {
+        if let Some(node) = shared.write().node_mut(ActiveNode::Remote(device_id(device))) {
+            if error.is_none() {
                 node.history.push(shared.started.elapsed().as_millis() as u64, &snap.hw);
             }
+            node.error = error;
             let llm = std::mem::take(&mut snap.llm);
             node.snap = snap;
             node.set_llm(llm);
         }
+        shared.repaint();
     }
 }
 
@@ -175,7 +200,7 @@ fn start_job(
         let Some(node) = s.node_mut(which) else { return };
         if node.busy.is_some() {
             drop(s);
-            shared.notice(which, "다른 모델 작업이 끝난 뒤 다시 시도해 주세요");
+            shared.notice(which, shared.lang().text().busy_notice);
             return;
         }
         node.busy = Some(label.clone());
@@ -197,22 +222,22 @@ fn start_job(
         }
         if let Err(e) = result {
             shared.notice(which, e.clone());
-            shared.balloon("모델 작업 실패", e);
+            shared.balloon(shared.lang().text().model_job_failed, e);
         }
         shared.wake(Wake::Now);
     });
 }
 
-fn post_remote(shared: &AppShared, path: &str, body: serde_json::Value) -> Result<(), String> {
-    let cfg = shared.config();
-    let url = format!("{}{path}", cfg.remote_agent_url.trim().trim_end_matches('/'));
-    shared.control.post(&url, &cfg.remote_agent_token, body)
+fn post_remote(shared: &AppShared, id: u64, path: &str, body: serde_json::Value) -> Result<(), String> {
+    let device = shared.read().remotes.iter().map(|(d, _)| d).find(|d| device_id(d) == id).cloned();
+    let device = device.ok_or_else(|| shared.lang().text().removed_device.to_string())?;
+    shared.control.post(&device.url(path), &device.token, body)
 }
 
 pub fn load_model(shared: &Arc<AppShared>, which: ActiveNode, model: InstalledModel) {
     start_job(shared, which, model.name.clone(), move |shared| match which {
-        ActiveNode::Remote => {
-            post_remote(shared, "/llm/load", serde_json::json!({"model": model.name, "provider": model.provider}))
+        ActiveNode::Remote(id) => {
+            post_remote(shared, id, "/llm/load", serde_json::json!({"model": model.name, "provider": model.provider}))
         }
         ActiveNode::Local => {
             let cfg = shared.config();
@@ -227,8 +252,8 @@ pub fn unload_models(shared: &Arc<AppShared>, which: ActiveNode) {
     if loaded.is_empty() {
         return;
     }
-    start_job(shared, which, "모델 내리는 중".to_string(), move |shared| match which {
-        ActiveNode::Remote => post_remote(shared, "/llm/unload", serde_json::json!({})),
+    start_job(shared, which, shared.lang().text().unloading_model.to_string(), move |shared| match which {
+        ActiveNode::Remote(id) => post_remote(shared, id, "/llm/unload", serde_json::json!({})),
         ActiveNode::Local => shared.control.unload(&Endpoints::from(&*shared.config()), &loaded),
     });
 }
@@ -241,27 +266,10 @@ pub fn toggle_ollama(shared: &Arc<AppShared>) {
                 let _ = Command::new("taskkill").args(["/IM", name, "/F"]).creation_flags(CREATE_NO_WINDOW).output();
             }
         } else if Command::new("ollama").arg("serve").creation_flags(CREATE_NO_WINDOW).spawn().is_err() {
-            shared.notice(ActiveNode::Local, "ollama 명령을 찾지 못했습니다. 설치되어 있는지 확인해 주세요");
+            shared.notice(ActiveNode::Local, shared.lang().text().ollama_missing);
             return;
         }
         std::thread::sleep(Duration::from_millis(1200));
         shared.wake(Wake::Now);
     });
-}
-
-/// 하루에 한 번 새 버전을 확인한다. 내려받지는 않는다.
-pub fn update_loop(shared: Arc<AppShared>) {
-    std::thread::sleep(Duration::from_secs(20));
-    loop {
-        if shared.config().check_updates {
-            if let Some(tag) = platform::latest_tag() {
-                let known = shared.read().update.as_deref() == Some(tag.as_str());
-                if update::is_newer(&tag, env!("CARGO_PKG_VERSION")) && !known {
-                    shared.balloon("새 버전", format!("{tag} 버전이 나왔습니다. 트레이 메뉴에서 받을 수 있습니다."));
-                    shared.write().update = Some(tag);
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_secs(24 * 60 * 60));
-    }
 }

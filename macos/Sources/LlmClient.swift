@@ -15,6 +15,7 @@ actor LlmClient {
     private let quick: URLSession
     private let slow: URLSession
     private var offline: [Provider: (since: Date, failures: Int)] = [:]
+    private var remoteOffline: [String: (since: Date, failures: Int)] = [:]
     private let decoder: JSONDecoder = {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
@@ -48,8 +49,7 @@ actor LlmClient {
         guard !online.isEmpty else { return LlmSnapshot() }
         let loaded = online.flatMap(\.1.loaded)
         return LlmSnapshot(
-            // 서버가 셋 이상이면 한 줄에 들어가도록 앞머리를 뺀다.
-            endpointLabel: (online.count > 2 ? "" : "LOCAL LLM · ") + online.map(\.0.label).joined(separator: " + "),
+            endpointLabel: online.map(\.0.label).joined(separator: " · "),
             state: loaded.isEmpty ? .idle : .loaded,
             activeModel: loaded.first?.name,
             installed: online.flatMap(\.1.installed),
@@ -133,12 +133,33 @@ actor LlmClient {
         return "~" + iso[iso.index(after: t)...].prefix(5)
     }
 
-    func remote() async throws -> RemoteSnapshot {
-        let data = try await send("GET", Config.url(Key.remoteURL) + "/metrics", token: Config.text(Key.remoteToken), on: quick)
-        guard let snap = try? decoder.decode(RemoteSnapshot.self, from: data) else {
-            throw ServerError("에이전트 응답을 읽을 수 없습니다. 에이전트를 v0.2 이상으로 올려 주세요")
+    enum RemotePoll {
+        case skipped
+        case ok(RemoteSnapshot)
+        case failed(String)
+    }
+
+    func remote(_ device: Device, force: Bool) async -> RemotePoll {
+        if let off = remoteOffline[device.addr], !force,
+           Date().timeIntervalSince(off.since) < min(20, 1.5 * pow(2, Double(min(off.failures, 4)))) {
+            return .skipped
         }
-        return snap
+        do {
+            let data = try await send("GET", device.url("/metrics"), token: device.token, on: quick)
+            guard let snap = try? decoder.decode(RemoteSnapshot.self, from: data) else {
+                remoteOffline[device.addr] = (Date(), (remoteOffline[device.addr]?.failures ?? 0) + 1)
+                return .failed("에이전트 응답을 읽을 수 없습니다. 에이전트를 v0.2 이상으로 올려 주세요")
+            }
+            remoteOffline[device.addr] = nil
+            return .ok(snap)
+        } catch {
+            remoteOffline[device.addr] = (Date(), (remoteOffline[device.addr]?.failures ?? 0) + 1)
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    func pruneRemotes(keeping addrs: Set<String>) {
+        remoteOffline = remoteOffline.filter { addrs.contains($0.key) }
     }
 
     // MARK: 모델 교체
@@ -172,17 +193,8 @@ actor LlmClient {
         }
     }
 
-    func remotePost(_ path: String, _ body: [String: Any]) async throws {
-        try await post(Config.url(Key.remoteURL) + path, body, token: Config.text(Key.remoteToken))
-    }
-
-    /// 릴리스 페이지가 최신 태그 주소로 넘겨 주는 것만 읽는다.
-    func latestTag() async -> String? {
-        var req = URLRequest(url: Version.releases)
-        req.httpMethod = "HEAD"
-        req.setValue("nody-pulse", forHTTPHeaderField: "User-Agent")
-        guard let (_, resp) = try? await quick.data(for: req), let last = resp.url?.lastPathComponent else { return nil }
-        return Version.parse(last) == nil ? nil : last
+    func remotePost(_ device: Device, _ path: String, _ body: [String: Any]) async throws {
+        try await post(device.url(path), body, token: device.token)
     }
 
     // MARK: HTTP

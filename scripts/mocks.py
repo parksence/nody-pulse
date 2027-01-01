@@ -2,7 +2,9 @@
 
 직접 실행하면 Ollama(21434), LM Studio(21234), llama.cpp(28080), 원격 에이전트(29434)를 함께 띄운다.
 """
+import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -166,9 +168,56 @@ class Agent(Mock):
         return 200, {"ok": True}
 
 
+class Releases:
+    """GitHub 릴리스 페이지 흉내. 최신 태그로 넘겨 주고 파일과 체크섬을 내려 준다."""
+
+    def __init__(self, port, files, tag="v0.0.1"):
+        self.tag, self.files, self.corrupt, self.downloads = tag, files, False, []
+        mock = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_HEAD(self):
+                self.do_GET()
+
+            def do_GET(self):
+                base = f"http://127.0.0.1:{port}"
+                name = self.path.rsplit("/", 1)[-1]
+                if self.path == "/releases/latest":
+                    self.send_response(302)
+                    self.send_header("Location", f"{base}/releases/tag/{mock.tag}")
+                    self.send_header("Content-Length", "0")
+                    return self.end_headers()
+                if self.path.startswith("/releases/tag/"):
+                    body = b"release page"
+                elif name == "SHA256SUMS.txt":
+                    body = "".join(f"{hashlib.sha256(d).hexdigest()}  {n}\n" for n, d in mock.files.items()).encode()
+                elif name in mock.files:
+                    mock.downloads.append(self.path)
+                    body = mock.files[name] + (b"!" if mock.corrupt else b"")
+                else:
+                    return self.send_error(404)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command == "GET":
+                    self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
 if __name__ == "__main__":
     Ollama(21434)
     LmStudio(21234)
     LlamaCpp(28080)
     Agent(29434)
+    for path in sys.argv[1:]:
+        with open(path, "rb") as f:
+            files = {os.path.basename(path): f.read()}
+        Releases(39500, files, "v9.9.9")
+        Releases(39501, files, "v9.9.9").corrupt = True
     threading.Event().wait()
