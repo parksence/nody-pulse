@@ -179,6 +179,7 @@ fn start_job(
             return;
         }
         node.busy = Some(label.clone());
+        node.clear_notice();
         node.snap.llm.state = LlmState::Loading;
         node.snap.llm.active_model = Some(label);
     }
@@ -188,6 +189,11 @@ fn start_job(
         let result = job(&shared);
         if let Some(node) = shared.write().node_mut(which) {
             node.busy = None;
+            if result.is_err() {
+                // 기존 모델은 이미 내려갔을 수 있다. 정확한 상태는 바로 이어지는 조회가 채운다.
+                node.snap.llm.state = LlmState::Idle;
+                node.snap.llm.active_model = None;
+            }
         }
         if let Err(e) = result {
             shared.notice(which, e.clone());

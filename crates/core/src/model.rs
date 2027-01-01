@@ -100,6 +100,11 @@ impl LlmSnapshot {
         self.endpoint_label.contains(Provider::Ollama.label())
     }
 
+    /// llama.cpp와 vLLM은 서버를 끄기 전에는 모델을 내릴 수 없다.
+    pub fn can_unload(&self) -> bool {
+        self.loaded.iter().any(|l| matches!(l.provider, Provider::Ollama | Provider::LmStudio))
+    }
+
     /// 여러 모델이 올라가 있으면 "이름 +1"처럼 나머지 개수를 붙인다.
     pub fn active_title(&self) -> Option<String> {
         let name = self.active_model.clone()?;

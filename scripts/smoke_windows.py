@@ -157,6 +157,8 @@ click(*row(4))
 wait("오래 걸리는 모델 요청", lambda: ["load", "slow:8b"] in ollama.calls)
 edit_config(ui_scale=1.5)
 wait("로드 중 설정 반영(배율 1.5)", lambda: size() == (W * 1.5, H * 1.5), timeout=4)
+r = rect()
+assert r[2] <= user32.GetSystemMetrics(0) and r[3] <= user32.GetSystemMetrics(1), f"커진 창이 화면을 벗어남 {r}"
 assert "slow:8b" not in ollama.active, "로드가 이미 끝나 검증이 되지 않음"
 shot("5-scale-150")
 edit_config(ui_scale=0)

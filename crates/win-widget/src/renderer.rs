@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP,
 };
 use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -139,6 +140,9 @@ fn make_format(
         )?;
         let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        // 칸보다 긴 글자는 잘라 내지 않고 말줄임표로 끝낸다.
+        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+        let _ = fmt.SetTrimming(&trim, &dw.CreateEllipsisTrimmingSign(&fmt)?);
         Ok(fmt)
     }
 }
@@ -402,7 +406,7 @@ impl PulseRenderer {
                 let r_unload = rect(22.0, y + 79.0, if local { 22.0 + half } else { w - 22.0 }, y + 104.0);
                 let r_toggle = rect(28.0 + half, y + 79.0, w - 22.0, y + 104.0);
 
-                if node.llm.state == LlmState::Loaded {
+                if node.llm.state == LlmState::Loaded && node.llm.can_unload() {
                     draw_pill_btn(&rt, &self.fmt_btn, r_unload, "모델 내리기", false, flags, &b_red_soft, &b_btn_hover, &b_red_soft, &b_card_border, &b_red_text, &b_text);
                     self.hit_regions.push(HitRegion { rect: r_unload, action: HitAction::UnloadModel });
                 } else {
@@ -484,7 +488,7 @@ impl PulseRenderer {
                 let br = rect(12.0, y, w - 12.0, y + 54.0);
                 fill_rounded(&rt, br, 10.0, &b_card, Some(&b_card_border));
                 draw_text(&rt, &self.fmt_label, &node.bridge_title, rect(22.0, y + 8.0, w - 120.0, y + 25.0), &b_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
-                draw_text(&rt, &self.fmt_mono, &node.bridge_status, rect(w - 125.0, y + 8.0, w - 22.0, y + 25.0), &b_green_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                draw_text(&rt, &self.fmt_mono, &node.bridge_status, rect(w - 125.0, y + 8.0, w - 22.0, y + 25.0), if snaps.remote.as_ref().is_some_and(|r| r.snap.online) { &b_green_text } else { &b_muted }, DWRITE_TEXT_ALIGNMENT_TRAILING);
                 draw_text(&rt, &self.fmt_small, &node.bridge_left, rect(22.0, y + 29.0, w - 105.0, y + 47.0), &b_text, DWRITE_TEXT_ALIGNMENT_LEADING);
                 draw_text(&rt, &self.fmt_mono, &node.bridge_right, rect(w - 105.0, y + 29.0, w - 22.0, y + 47.0), &b_blue_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
             }

@@ -124,6 +124,8 @@ fn merge(online: Vec<(Provider, ServerStatus)>, vram_total_mb: u64) -> LlmSnapsh
         return LlmSnapshot { vram_total_mb, ..Default::default() };
     };
     let labels: Vec<&str> = online.iter().map(|(p, _)| p.label()).collect();
+    // 서버가 셋 이상이면 한 줄에 들어가도록 앞머리를 뺀다.
+    let prefix = if labels.len() > 2 { "" } else { "LOCAL LLM · " };
     let labels = labels.join(" + ");
     let first = first.label().to_string();
 
@@ -135,7 +137,7 @@ fn merge(online: Vec<(Provider, ServerStatus)>, vram_total_mb: u64) -> LlmSnapsh
     let active = loaded.first();
     LlmSnapshot {
         provider: active.map(|l: &LoadedModel| l.provider.label().to_string()).unwrap_or(first),
-        endpoint_label: format!("LOCAL LLM · {labels}"),
+        endpoint_label: format!("{prefix}{labels}"),
         state: if active.is_some() { LlmState::Loaded } else { LlmState::Idle },
         active_model: active.map(|l| l.name.clone()),
         vram_used_mb: loaded.iter().map(|l| l.vram_mb).sum(),

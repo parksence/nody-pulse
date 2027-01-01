@@ -21,7 +21,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
-use windows::Win32::Graphics::Gdi::{InvalidateRect, MonitorFromPoint, ValidateRect, MONITOR_DEFAULTTONULL};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
@@ -230,7 +233,16 @@ fn resize_widget(hwnd: HWND) {
         return;
     };
     unsafe {
-        let _ = SetWindowPos(hwnd, z_order(pinned), 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE);
+        // 커지면서 화면 밖으로 나가는 만큼만 안쪽으로 당긴다. 크기가 그대로면 사용자가 둔 자리를 지킨다.
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let grew = w > r.right - r.left || h > r.bottom - r.top;
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if grew && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            r.left = r.left.min(mi.rcWork.right - w).max(mi.rcWork.left);
+            r.top = r.top.min(mi.rcWork.bottom - h).max(mi.rcWork.top);
+        }
+        let _ = SetWindowPos(hwnd, z_order(pinned), r.left, r.top, w, h, SWP_NOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }

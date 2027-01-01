@@ -47,6 +47,10 @@ impl Node {
         }
     }
 
+    pub fn clear_notice(&mut self) {
+        self.notice = None;
+    }
+
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(t, _)| t.as_str())
     }
