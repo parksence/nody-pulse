@@ -149,6 +149,28 @@ def finish():
     print("ok: 정상 종료", flush=True)
 
 
+# --- 띄워 둔 채 쓰는 자원 ---
+def cpu_ms():
+    t = [wintypes.FILETIME() for _ in range(4)]
+    handle = wintypes.HANDLE(int(proc._handle))
+    assert ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, t)), "GetProcessTimes 실패"
+    return sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in t[2:]) / 1e4
+
+
+class MemoryCounters(ctypes.Structure):
+    """PROCESS_MEMORY_COUNTERS_EX"""
+    _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [(n, ctypes.c_size_t) for n in (
+        "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage", "QuotaPagedPoolUsage",
+        "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage", "PrivateUsage")]
+
+
+def memory_text():
+    m = MemoryCounters(cb=ctypes.sizeof(MemoryCounters))
+    handle = wintypes.HANDLE(int(proc._handle))
+    assert ctypes.windll.kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(m), m.cb), "GetProcessMemoryInfo 실패"
+    return f"Working Set {m.WorkingSetSize / 2**20:.1f} MB, Private {m.PrivateUsage / 2**20:.1f} MB"
+
+
 # CI 가상 머신이 띄워 둔 시스템 안내 창이 반투명한 위젯 뒤로 비치지 않게 닫는다.
 while popup := user32.FindWindowW("#32770", "System Properties"):
     user32.SendMessageW(popup, 0x0010, 0, 0)
@@ -159,6 +181,7 @@ start()
 wait("기본 크기", lambda: size() == (W, H))
 wait("기본 설정 파일 생성", lambda: config.exists() and "ollama_url" in config.read_text("utf-8"))
 time.sleep(4)
+print(f"시작 직후 메모리: {memory_text()}", flush=True)
 shot("0-en-auto")  # 영어 Windows CI에서 auto가 영어로 뜨는지 확인한다.
 edit_config(language='"ko"')
 time.sleep(5)  # 그래프가 그려질 만큼 기록을 쌓는다.
@@ -284,7 +307,9 @@ def above(a, b):
     return False
 
 
+before = cpu_ms()
 time.sleep(5)  # 위젯이 몇 번 갱신될 시간
+print(f"설정 창을 연 채 5초간 CPU 시간: {cpu_ms() - before:.0f} ms, {memory_text()}", flush=True)
 assert above(dlg, hwnd), "위젯이 설정 창을 덮었다"
 press(SWAP)
 wait("스위치가 바로 저장됨", lambda: saved("auto_swap_unload") is False)
@@ -386,20 +411,12 @@ assert fetch_share("wrong-token")[0] == 401, "틀린 토큰을 막아야 한다"
 print("ok: 내장 공유 서버 인증 확인", flush=True)
 
 
-# --- 띄워 둔 채 쓰는 자원 ---
-def cpu_ms():
-    t = [wintypes.FILETIME() for _ in range(4)]
-    handle = wintypes.HANDLE(int(proc._handle))
-    assert ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, t)), "GetProcessTimes 실패"
-    return sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in t[2:]) / 1e4
-
-
 edit_config(devices="[]", share="false")
 wait("원격 해제", lambda: size() == (W, H))
 wait("공유 서버 종료", lambda: fetch_share(share_token)[0] == 0)
 before = cpu_ms()
 time.sleep(20)
-print(f"20초간 CPU 시간: {cpu_ms() - before:.0f} ms", flush=True)
+print(f"20초간 CPU 시간: {cpu_ms() - before:.0f} ms, {memory_text()}", flush=True)
 shot("14-final")
 agent.kill()
 
