@@ -74,6 +74,9 @@ jobs:
       - name: Run unit tests
         run: cargo test -p nody-pulse-core -p nody-pulse-telemetry -p nody-pulse-agent
 
+      - name: Build Rust agent (release)
+        run: cargo build --release -p nody-pulse-agent
+
       - name: Integration test (Swift app against mock servers)
         run: ./macos/test-macos.sh macos-shots
 
@@ -82,9 +85,6 @@ jobs:
         with:
           name: macos-screenshots
           path: macos-shots
-
-      - name: Build Rust agent (release)
-        run: cargo build --release -p nody-pulse-agent
 
       - name: Build native Swift macOS app
         run: |

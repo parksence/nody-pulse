@@ -13,10 +13,20 @@ for f in "$ROOT"/macos/Sources/*.swift; do
 done
 swiftc -target arm64-apple-macos13.0 "${SOURCES[@]}" "$ROOT/macos/Tests/main.swift" -o "$BIN/test"
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+AGENT="${AGENT_BIN:-$TARGET_DIR/release/nody-pulse-agent}"
+if [ ! -x "$AGENT" ]; then
+  AGENT="$TARGET_DIR/debug/nody-pulse-agent"
+fi
+if [ ! -x "$AGENT" ] && command -v cargo >/dev/null 2>&1; then
+  (cd "$ROOT" && cargo build -p nody-pulse-agent)
+  AGENT="$TARGET_DIR/debug/nody-pulse-agent"
+fi
+
 # 업데이트 전후로 쓸 앱 두 개와, 새 버전을 내려 주는 모의 릴리스 서버
 OLD="$BIN/install/NodyPulse.app"
 mkdir -p "$BIN/install" "$BIN/release"
-APP_OUT="$BIN/release/NodyPulse.app" APP_VERSION=9.9.9 "$ROOT/macos/build-macos.sh" >/dev/null
+SKIP_AGENT=1 APP_OUT="$BIN/release/NodyPulse.app" APP_VERSION=9.9.9 "$ROOT/macos/build-macos.sh" >/dev/null
 ditto -c -k --keepParent "$BIN/release/NodyPulse.app" "$BIN/release/NodyPulse-macOS.zip"
 ditto "$BIN/release/NodyPulse.app" "$OLD"
 plutil -replace CFBundleShortVersionString -string 0.0.1 "$OLD/Contents/Info.plist"
@@ -26,7 +36,7 @@ python3 "$ROOT/scripts/mocks.py" "$BIN/release/NodyPulse-macOS.zip" &
 MOCKS=$!
 trap 'kill $MOCKS; pkill -f "$BIN/install/NodyPulse.app" || true; rm -rf "$BIN"' EXIT
 sleep 1
-"$BIN/test" "$OUT" "$OLD"
+"$BIN/test" "$OUT" "$OLD" "$AGENT"
 
 # 테스트 프로그램이 끝나면 바뀐 앱이 스스로 다시 떠야 한다.
 for _ in $(seq 1 50); do

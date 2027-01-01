@@ -1,6 +1,6 @@
 //! Direct2D로 위젯을 그린다. 좌표는 배율 1 기준이고 실제 픽셀 변환은 렌더 타깃의 DPI에 맡긴다.
 
-use crate::state::{ActiveNode, Node, Snapshots, Update};
+use crate::state::{device_id, ActiveNode, Node, Snapshots, Update};
 use nody_pulse_core::model::{InstalledModel, LlmState, NodeSnapshot};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
@@ -37,13 +37,33 @@ pub enum HitAction {
     OpenSettings,
     ApplyUpdate,
     SelectNode(ActiveNode),
-    ToggleModelMenu,
+    OpenModels,
+    OpenDevices,
+    CloseSheet,
     PickModel(InstalledModel),
     NextGpu,
     UnloadModel,
     ToggleOllama,
     /// 눌러도 아무 일이 없는 자리. 뒤에 깔린 영역이 눌리지 않게 막는다.
     Nothing,
+}
+
+/// 아래에서 올라오는 목록
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    None,
+    Models,
+    Devices,
+}
+
+impl Sheet {
+    pub fn len(self, snaps: &Snapshots, node: ActiveNode) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Models => snaps.node(node).snap.llm.installed.len(),
+            Self::Devices => snaps.remotes.len() + 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -53,9 +73,9 @@ pub struct UiFlags {
     pub pinned: bool,
     pub locked: bool,
     pub dark: bool,
-    pub model_menu_open: bool,
-    /// 모델 목록에서 맨 위에 보이는 항목
-    pub menu_offset: usize,
+    pub sheet: Sheet,
+    /// 목록에서 맨 위에 보이는 항목
+    pub sheet_offset: usize,
     pub gpu_index: usize,
     pub hover_x: f32,
     pub hover_y: f32,
@@ -69,8 +89,8 @@ impl Default for UiFlags {
             pinned: true,
             locked: false,
             dark: false,
-            model_menu_open: false,
-            menu_offset: 0,
+            sheet: Sheet::None,
+            sheet_offset: 0,
             gpu_index: 0,
             hover_x: -1.0,
             hover_y: -1.0,
@@ -78,8 +98,10 @@ impl Default for UiFlags {
     }
 }
 
-/// 모델 목록에 한 번에 보이는 줄 수. 나머지는 휠로 넘긴다.
-pub const MENU_ROWS: usize = 5;
+/// 목록에 한 번에 보이는 줄 수. 나머지는 휠로 넘긴다.
+pub const SHEET_ROWS: usize = 5;
+/// 이 수까지는 탭으로 나란히 두고, 넘으면 목록에서 고르게 한다.
+const MAX_TABS: usize = 3;
 const PAD: f32 = 12.0;
 const HEADER_H: f32 = 48.0;
 const BANNER_H: f32 = 52.0;
@@ -172,6 +194,7 @@ mod glyph {
     pub const HIDE: &str = "\u{E921}";
     pub const CLOSE: &str = "\u{E711}";
     pub const CHECK: &str = "\u{E73E}";
+    pub const DOWN: &str = "\u{E70D}";
 }
 
 struct Fonts {
@@ -282,7 +305,7 @@ impl PulseRenderer {
         let (rt, brush) = self.ensure_target(hwnd, size, scale).inspect_err(|_| self.target = None)?;
         let node = snaps.node(flags.active_node);
         flags.gpu_index %= node.snap.hw.gpus.len().max(1);
-        flags.menu_offset = flags.menu_offset.min(node.snap.llm.installed.len().saturating_sub(MENU_ROWS));
+        flags.sheet_offset = flags.sheet_offset.min(flags.sheet.len(snaps, flags.active_node).saturating_sub(SHEET_ROWS));
 
         let mut ui = Ui {
             d2d: &self.d2d,
@@ -345,11 +368,12 @@ fn model_title(node: &NodeSnapshot) -> String {
 }
 
 /// 메모리와 유지 시각을 한 줄로 적는다.
-fn model_detail(node: &NodeSnapshot) -> String {
+fn model_detail(node: &Node) -> String {
+    let (node, error) = (&node.snap, &node.error);
     let llm = &node.llm;
     let memory = match (llm.vram_used_mb, node.hw.vram_total_mb) {
         (0, _) if llm.state == LlmState::Offline && node.online => return "Ollama, LM Studio, llama.cpp, vLLM을 찾고 있습니다".into(),
-        (0, _) if llm.state == LlmState::Offline => return "에이전트 주소와 토큰을 확인해 주세요".into(),
+        (0, _) if llm.state == LlmState::Offline => return error.clone().unwrap_or_else(|| "응답을 기다리는 중입니다".into()),
         (0, _) => return format!("설치된 모델 {}개", llm.installed.len()),
         (used, Some(total)) if total > 0 => format!("VRAM {:.1} / {:.1}GB", gb(used), gb(total)),
         (used, _) => format!("VRAM {:.1}GB", gb(used)),
@@ -417,8 +441,8 @@ impl Ui<'_> {
             self.banner(y, &snaps.update);
             y += BANNER_H;
         }
-        if let Some(remote) = &snaps.remote {
-            self.tabs(y, &snaps.local.snap.name, &remote.snap);
+        if !snaps.remotes.is_empty() {
+            self.tabs(y, snaps);
             y += TABS_H;
         }
         if self.flags.compact {
@@ -428,8 +452,10 @@ impl Ui<'_> {
             self.llm(y, node);
             self.metrics(y + LLM_H + GAP, node)?;
             self.footer(snaps, &node.snap);
-            if self.flags.model_menu_open {
-                self.sheet(&node.snap);
+            match self.flags.sheet {
+                Sheet::None => {}
+                Sheet::Models => self.model_sheet(&node.snap),
+                Sheet::Devices => self.device_sheet(snaps),
             }
         }
         self.header();
@@ -484,25 +510,37 @@ impl Ui<'_> {
         self.button(rect(split, y + 7.0, self.w - PAD - 7.0, y + 37.0), button, true, HitAction::ApplyUpdate);
     }
 
-    unsafe fn tabs(&mut self, y: f32, local: &str, remote: &NodeSnapshot) {
+    unsafe fn tabs(&mut self, y: f32, snaps: &Snapshots) {
         let track = rect(PAD, y, self.w - PAD, y + TABS_H - GAP);
+        let middle = (track.top + track.bottom) / 2.0;
+        let nodes = devices(snaps);
+        if nodes.len() > MAX_TABS {
+            let Some((_, now)) = nodes.iter().find(|(id, _)| *id == self.flags.active_node).or(nodes.first()) else { return };
+            let hover = self.hovered(&track);
+            self.round(track, 11.0, if hover { self.p.fill_hover } else { self.p.track });
+            self.dot(PAD + 18.0, middle, 3.5, if now.snap.online { self.p.good } else { self.p.dim });
+            self.text(&self.fonts.strong, &now.snap.name, rect(PAD + 32.0, track.top, self.w - 130.0, track.bottom), self.p.text, LEFT);
+            let count = format!("장비 {}대", nodes.len());
+            self.text(&self.fonts.small, &count, rect(self.w - 130.0, track.top, self.w - PAD - 32.0, track.bottom), self.p.sub, RIGHT);
+            self.text(&self.fonts.icon, glyph::DOWN, rect(self.w - PAD - 28.0, track.top, self.w - PAD - 10.0, track.bottom), self.p.sub, CENTER);
+            self.hit(track, HitAction::OpenDevices);
+            return;
+        }
         self.round(track, 11.0, self.p.track);
-        let mid = self.w / 2.0;
-        for (node, name, l, r) in [
-            (ActiveNode::Local, local, track.left, mid),
-            (ActiveNode::Remote, remote.name.as_str(), mid, track.right),
-        ] {
-            let r = rect(l + 3.0, y + 3.0, r - 3.0, track.bottom - 3.0);
-            let on = self.flags.active_node == node;
+        let width = (track.right - track.left) / nodes.len() as f32;
+        for (i, (id, node)) in nodes.iter().enumerate() {
+            let left = track.left + width * i as f32;
+            let r = rect(left + 3.0, track.top + 3.0, left + width - 3.0, track.bottom - 3.0);
+            let on = self.flags.active_node == *id;
             if on {
                 self.round(r, 9.0, self.p.thumb);
             }
-            self.text(&self.fonts.strong, name, rect(r.left + 16.0, r.top, r.right - 16.0, r.bottom), if on { self.p.text } else { self.p.sub }, CENTER);
-            if node == ActiveNode::Remote {
-                let c = if remote.online { self.p.good } else { self.p.dim };
-                self.dot(r.right - 13.0, (r.top + r.bottom) / 2.0, 3.0, c);
+            let c = if on { self.p.text } else { self.p.sub };
+            self.text(&self.fonts.strong, &node.snap.name, rect(r.left + 16.0, r.top, r.right - 16.0, r.bottom), c, CENTER);
+            if *id != ActiveNode::Local {
+                self.dot(r.right - 10.0, middle, 3.0, if node.snap.online { self.p.good } else { self.p.dim });
             }
-            self.hit(r, HitAction::SelectNode(node));
+            self.hit(r, HitAction::SelectNode(*id));
         }
     }
 
@@ -528,7 +566,11 @@ impl Ui<'_> {
         self.text(&self.fonts.model, &model_title(snap), rect(l, y + 36.0, r, y + 62.0), self.p.text, LEFT);
         match node.notice() {
             Some(notice) => self.text(&self.fonts.notice, notice, rect(l, y + 62.0, r, y + 95.0), self.p.danger, LEFT),
-            None => self.text(&self.fonts.body, &model_detail(snap), rect(l, y + 65.0, r, y + 83.0), self.p.sub, LEFT),
+            None if node.error.is_some() => {
+                let why = model_detail(node);
+                self.text(&self.fonts.notice, &why, rect(l, y + 62.0, r, y + 95.0), self.p.sub, LEFT)
+            }
+            None => self.text(&self.fonts.body, &model_detail(node), rect(l, y + 65.0, r, y + 83.0), self.p.sub, LEFT),
         }
 
         let (top, bottom) = (y + 98.0, y + 134.0);
@@ -543,10 +585,10 @@ impl Ui<'_> {
             }
             LlmState::Loaded if snap.llm.can_unload() => {
                 let split = r - 92.0;
-                self.button(rect(l, top, split - GAP, bottom), "모델 변경", true, HitAction::ToggleModelMenu);
+                self.button(rect(l, top, split - GAP, bottom), "모델 변경", true, HitAction::OpenModels);
                 self.button(rect(split, top, r, bottom), "내리기", false, HitAction::UnloadModel);
             }
-            _ => self.button(full, "모델 선택", true, HitAction::ToggleModelMenu),
+            _ => self.button(full, "모델 선택", true, HitAction::OpenModels),
         }
     }
 
@@ -652,70 +694,127 @@ impl Ui<'_> {
         }
     }
 
-    /// 아래에서 올라온 모델 목록. 바깥을 누르면 닫힌다.
-    unsafe fn sheet(&mut self, node: &NodeSnapshot) {
+    unsafe fn model_sheet(&mut self, node: &NodeSnapshot) {
+        let models = &node.llm.installed;
+        let several_servers = models.iter().any(|m| m.provider != models[0].provider);
+        let rows = models.iter().map(|m| {
+            let size = m.size_gb_str();
+            let info = if several_servers { format!("{}  ·  {size}", m.provider.label()) } else { size };
+            let selected = node.llm.is_loaded(m);
+            Row {
+                dot: None,
+                label: m.name.clone(),
+                info: if selected { "사용 중".into() } else { info },
+                selected,
+                action: HitAction::PickModel(m.clone()),
+            }
+        });
+        let info_w = if several_servers { 134.0 } else { 76.0 };
+        self.sheet("모델 선택", &format!("{}개 설치됨", models.len()), "바꿀 수 있는 설치 모델이 없습니다", rows.collect(), info_w);
+    }
+
+    /// 장비마다 지금 쓰는 모델과 사용률을 한눈에 보여 준다.
+    unsafe fn device_sheet(&mut self, snaps: &Snapshots) {
+        let rows = devices(snaps).into_iter().map(|(id, node)| {
+            let (snap, hw) = (&node.snap, &node.snap.hw);
+            let usage = hw.gpu_pct.map_or(format!("CPU {}%", hw.cpu_pct), |p| format!("GPU {p}%"));
+            let info = match snap.llm.state {
+                _ if !snap.online => "연결 안 됨".to_string(),
+                LlmState::Loaded => format!("{}  ·  {usage}", snap.llm.active_title().unwrap_or_default()),
+                state => format!("{}  ·  {usage}", status(state, self.p).0),
+            };
+            Row {
+                dot: Some(if snap.online { status(snap.llm.state, self.p).1 } else { self.p.dim }),
+                label: snap.name.clone(),
+                info,
+                selected: id == self.flags.active_node,
+                action: HitAction::SelectNode(id),
+            }
+        });
+        let rows: Vec<_> = rows.collect();
+        self.sheet("장비 선택", &format!("{}대", rows.len()), "", rows, 190.0);
+    }
+
+    /// 아래에서 올라온 목록. 바깥을 누르면 닫힌다.
+    unsafe fn sheet(&mut self, title: &str, count: &str, empty: &str, items: Vec<Row>, info_w: f32) {
         let content = rect(0.0, HEADER_H, self.w, self.h);
         self.rt.FillRectangle(&content, self.paint_with(0x000000, if self.flags.dark { 0.55 } else { 0.38 }));
         self.hits.clear();
-        self.hit(content, HitAction::ToggleModelMenu);
+        self.hit(content, HitAction::CloseSheet);
 
-        let models = &node.llm.installed;
-        let rows = models.len().clamp(1, MENU_ROWS);
-        let top = sheet_top(self.h, models.len());
-        self.round(rect(1.0, top, self.w - 1.0, self.h - 1.0), 16.0, self.p.card);
-        self.rt.FillRectangle(&rect(1.0, self.h - 20.0, self.w - 1.0, self.h - 7.0), self.paint_with(self.p.card, 1.0));
+        let total = items.len();
+        let top = sheet_top(self.h, total);
+        // 아래쪽 모서리는 창 밖으로 내보내 창의 둥근 모서리와 겹치지 않게 한다.
+        self.round(rect(0.0, top, self.w, self.h + 20.0), 16.0, self.p.card);
         self.hit(rect(0.0, top, self.w, self.h), HitAction::Nothing);
 
-        self.text(&self.fonts.title, "모델 선택", rect(20.0, top + 8.0, 120.0, top + 44.0), self.p.text, LEFT);
-        self.text(&self.fonts.small, &format!("{}개 설치됨", models.len()), rect(120.0, top + 8.0, self.w - 54.0, top + 44.0), self.p.dim, RIGHT);
+        self.text(&self.fonts.title, title, rect(20.0, top + 8.0, 120.0, top + 44.0), self.p.text, LEFT);
+        self.text(&self.fonts.small, count, rect(120.0, top + 8.0, self.w - 54.0, top + 44.0), self.p.dim, RIGHT);
         let close = rect(self.w - 46.0, top + 11.0, self.w - 16.0, top + 41.0);
         if self.hovered(&close) {
             self.round(close, 8.0, self.p.fill_hover);
         }
         self.text(&self.fonts.icon, glyph::CLOSE, close, self.p.sub, CENTER);
-        self.hit(close, HitAction::ToggleModelMenu);
+        self.hit(close, HitAction::CloseSheet);
 
         let first = top + SHEET_HEAD;
-        if models.is_empty() {
-            self.text(&self.fonts.body, "바꿀 수 있는 설치 모델이 없습니다", rect(20.0, first, self.w - 20.0, first + ROW_H), self.p.dim, LEFT);
+        if items.is_empty() {
+            self.text(&self.fonts.body, empty, rect(20.0, first, self.w - 20.0, first + ROW_H), self.p.dim, LEFT);
         }
-        let several_servers = models.iter().any(|m| m.provider != models[0].provider);
-        for (i, m) in models.iter().skip(self.flags.menu_offset).take(MENU_ROWS).enumerate() {
+        for (i, row) in items.into_iter().skip(self.flags.sheet_offset).take(SHEET_ROWS).enumerate() {
             let y = first + i as f32 * ROW_H;
             let r = rect(10.0, y, self.w - 10.0, y + ROW_H - 2.0);
-            let loaded = node.llm.is_loaded(m);
-            if loaded {
+            if row.selected {
                 self.round(r, 10.0, self.p.accent_soft);
             } else if self.hovered(&r) {
                 self.round(r, 10.0, self.p.fill);
             }
-            let split = self.w - if several_servers { 158.0 } else { 100.0 };
-            let (font, c) = if loaded { (&self.fonts.strong, self.p.accent_text) } else { (&self.fonts.body, self.p.text) };
-            self.text(font, &m.name, rect(22.0, r.top, split, r.bottom), c, LEFT);
-            if loaded {
-                self.text(&self.fonts.small, "사용 중", rect(split, r.top, self.w - 44.0, r.bottom), c, RIGHT);
-                self.text(&self.fonts.icon, glyph::CHECK, rect(self.w - 40.0, r.top, self.w - 22.0, r.bottom), c, CENTER);
-            } else {
-                let size = m.size_gb_str();
-                let info = if several_servers { format!("{}  ·  {size}", m.provider.label()) } else { size };
-                self.text(&self.fonts.small, &info, rect(split, r.top, self.w - 24.0, r.bottom), self.p.dim, RIGHT);
+            let mut left = 22.0;
+            if let Some(c) = row.dot {
+                self.dot(left + 3.5, y + 19.0, 3.5, c);
+                left += 16.0;
             }
-            self.hit(r, HitAction::PickModel(m.clone()));
+            let (font, label_c, info_c, right) = if row.selected {
+                (&self.fonts.strong, self.p.accent_text, self.p.accent_text, self.w - 44.0)
+            } else {
+                (&self.fonts.body, self.p.text, self.p.dim, self.w - 24.0)
+            };
+            let split = right - info_w;
+            self.text(font, &row.label, rect(left, r.top, split - 6.0, r.bottom), label_c, LEFT);
+            self.text(&self.fonts.small, &row.info, rect(split, r.top, right, r.bottom), info_c, RIGHT);
+            if row.selected {
+                self.text(&self.fonts.icon, glyph::CHECK, rect(self.w - 40.0, r.top, self.w - 22.0, r.bottom), info_c, CENTER);
+            }
+            self.hit(r, row.action);
         }
-        if models.len() > MENU_ROWS {
-            let track = rows as f32 * ROW_H - 2.0;
-            let bar = track * rows as f32 / models.len() as f32;
-            let at = first + track * self.flags.menu_offset as f32 / models.len() as f32;
+        if total > SHEET_ROWS {
+            let track = SHEET_ROWS as f32 * ROW_H - 2.0;
+            let bar = track * SHEET_ROWS as f32 / total as f32;
+            let at = first + track * self.flags.sheet_offset as f32 / total as f32;
             self.round(rect(self.w - 7.0, at, self.w - 4.0, at + bar), 1.5, self.p.fill_hover);
         }
     }
 }
 
+struct Row {
+    dot: Option<u32>,
+    label: String,
+    info: String,
+    selected: bool,
+    action: HitAction,
+}
+
+/// 이 PC와 등록한 장비를 화면에 보이는 순서대로.
+fn devices(snaps: &Snapshots) -> Vec<(ActiveNode, &Node)> {
+    let remotes = snaps.remotes.iter().map(|(d, n)| (ActiveNode::Remote(device_id(d)), n));
+    std::iter::once((ActiveNode::Local, &snaps.local)).chain(remotes).collect()
+}
+
 const SHEET_HEAD: f32 = 50.0;
 const ROW_H: f32 = 40.0;
 
-fn sheet_top(height: f32, models: usize) -> f32 {
-    height - (SHEET_HEAD + models.clamp(1, MENU_ROWS) as f32 * ROW_H + 10.0)
+fn sheet_top(height: f32, rows: usize) -> f32 {
+    height - (SHEET_HEAD + rows.clamp(1, SHEET_ROWS) as f32 * ROW_H + 10.0)
 }
 
 #[cfg(test)]
@@ -723,7 +822,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn model_sheet_fits_below_the_header() {
+    fn sheet_fits_below_the_header() {
         let (_, h) = window_size(false, false, false);
         assert!(sheet_top(h, 99) >= HEADER_H);
     }

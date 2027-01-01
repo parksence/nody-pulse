@@ -4,7 +4,9 @@ use nody_pulse_core::icon;
 use nody_pulse_core::model::LlmState;
 use std::mem::size_of;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD,
     RRF_RT_REG_SZ,
@@ -54,6 +56,28 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
         }
     };
     rc.ok().map_err(|e| format!("자동 실행 설정 실패: {}", e.message()))
+}
+
+pub fn copy_text(owner: HWND, text: &str) -> windows::core::Result<()> {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        OpenClipboard(owner)?;
+        let result = (|| {
+            EmptyClipboard()?;
+            let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2)?;
+            let dst = GlobalLock(mem) as *mut u16;
+            if dst.is_null() {
+                return Err(windows::core::Error::from_win32());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(mem);
+            // 성공하면 메모리의 주인은 클립보드가 된다.
+            SetClipboardData(CF_UNICODETEXT, HANDLE(mem.0)).map(|_| ())
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 pub fn open(target: &str) {

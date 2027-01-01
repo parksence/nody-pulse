@@ -1,3 +1,4 @@
+use crate::device::{self, Device};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,11 +13,12 @@ pub struct AppConfig {
     pub lm_studio_token: String,
     pub llama_cpp_url: String,
     pub vllm_url: String,
-    /// 원격 nody-pulse-agent 주소 (예: "http://100.x.y.z:19434"). 비우면 쓰지 않는다.
-    pub remote_agent_url: String,
-    /// 원격 에이전트의 NODY_PULSE_TOKEN과 같은 값
-    pub remote_agent_token: String,
-    pub remote_node_name: String,
+    /// 함께 볼 다른 장비의 연결 코드 목록
+    pub devices: Vec<String>,
+    /// 다른 장비에서 이 컴퓨터를 보고 모델을 바꿀 수 있게 한다
+    pub share: bool,
+    pub share_port: u16,
+    pub share_token: String,
     /// 새 모델을 올리기 전에 기존 모델을 내린다
     pub auto_swap_unload: bool,
     pub keep_alive: String,
@@ -44,9 +46,10 @@ impl Default for AppConfig {
             lm_studio_token: String::new(),
             llama_cpp_url: "http://127.0.0.1:8080".into(),
             vllm_url: "http://127.0.0.1:8000".into(),
-            remote_agent_url: String::new(),
-            remote_agent_token: String::new(),
-            remote_node_name: "Mac mini".into(),
+            devices: Vec::new(),
+            share: false,
+            share_port: 19434,
+            share_token: String::new(),
             auto_swap_unload: true,
             keep_alive: "15m".into(),
             hw_poll_visible_ms: 2000,
@@ -64,13 +67,24 @@ impl Default for AppConfig {
     }
 }
 
+const OLD_REMOTE_KEYS: [&str; 3] = ["remote_agent_url", "remote_agent_token", "remote_node_name"];
+
+/// v0.2까지 쓰던 항목
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OldRemote {
+    remote_agent_url: String,
+    remote_agent_token: String,
+    remote_node_name: String,
+}
+
 impl AppConfig {
     pub fn default_path() -> PathBuf {
         beside_exe("nody-pulse.toml")
     }
 
-    pub fn has_remote(&self) -> bool {
-        !self.remote_agent_url.trim().is_empty()
+    pub fn device_list(&self) -> Vec<Device> {
+        device::parse_list(&self.devices)
     }
 
     /// 잘못 적은 값 때문에 쉬지 않고 조회하거나 화면이 사라지지 않게 범위를 제한한다.
@@ -83,7 +97,15 @@ impl AppConfig {
     }
 
     fn parse(raw: &str) -> Option<Self> {
-        toml::from_str::<Self>(raw.trim_start_matches('\u{feff}')).ok().map(Self::clamped)
+        let raw = raw.trim_start_matches('\u{feff}');
+        let mut cfg = toml::from_str::<Self>(raw).ok()?;
+        let old = toml::from_str::<OldRemote>(raw).unwrap_or_default();
+        let addr = old.remote_agent_url.trim().trim_start_matches("http://").trim_end_matches('/');
+        if cfg.devices.is_empty() && !addr.is_empty() {
+            let name = if old.remote_node_name.is_empty() { addr.to_string() } else { old.remote_node_name };
+            cfg.devices.push(Device { name, addr: addr.into(), token: old.remote_agent_token }.code());
+        }
+        Some(cfg.clamped())
     }
 
     /// 파일의 주석과 모르는 항목은 그대로 두고 값만 바꿔 저장한다.
@@ -97,6 +119,9 @@ impl AppConfig {
                 toml_edit::DocumentMut::new()
             }
         };
+        for key in OLD_REMOTE_KEYS {
+            doc.remove(key);
+        }
         let values = toml_edit::ser::to_document(self).map_err(|e| e.to_string())?;
         for (key, item) in values.iter() {
             let Some(mut value) = item.as_value().cloned() else { continue };
@@ -136,6 +161,12 @@ impl ConfigFile {
         }
         let parsed = fs::read_to_string(&path).ok().and_then(|raw| AppConfig::parse(&raw));
         let ok = parsed.is_some() || !path.exists();
+        // 장비를 하나만 적던 v0.2 설정은 새 형식으로 바꿔 저장한다.
+        if let Some(cfg) = &parsed {
+            if fs::read_to_string(&path).is_ok_and(|raw| raw.contains(OLD_REMOTE_KEYS[0])) {
+                let _ = cfg.save(&path);
+            }
+        }
         let seen = stamp(&path);
         (Self { path, seen }, parsed.unwrap_or_default(), ok)
     }
@@ -238,5 +269,19 @@ mod tests {
         assert!(raw.starts_with("# 내 메모\nkeep_alive = \"30m\" # 짧게\nmine = 1\n"), "{raw}");
         assert_eq!(AppConfig::parse(&raw).unwrap(), cfg);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn moves_single_remote_of_v0_2_to_device_list() {
+        let path = temp("migrate.toml");
+        fs::write(&path, "# 메모\nkeep_alive = \"5m\"\nremote_agent_url = \"http://100.1.2.3:19434/\"\nremote_agent_token = \"tok\"\nremote_node_name = \"서버\"\n").unwrap();
+        let (_, cfg, ok) = ConfigFile::open(path.clone());
+        let want = Device { name: "서버".into(), addr: "100.1.2.3:19434".into(), token: "tok".into() };
+        assert!(ok && cfg.device_list() == [want]);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# 메모") && !saved.contains("remote_agent_url"), "{saved}");
+        // 장비를 지우면 예전 값이 되살아나지 않는다.
+        AppConfig { devices: vec![], ..cfg }.save(&path).unwrap();
+        assert!(ConfigFile::open(path).1.devices.is_empty());
     }
 }

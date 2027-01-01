@@ -106,6 +106,8 @@ struct NodeState {
     var history: [Sample] = []
     /// 지금 올리거나 내리는 모델. 끝날 때까지 조회 결과보다 우선해 보여 준다.
     var busy: String?
+    /// 연결하지 못한 이유
+    var error: String?
     var notice: String?
     var noticeUntil = Date.distantPast
 

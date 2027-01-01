@@ -42,6 +42,8 @@ extension LlmState {
 }
 
 private func gb(_ mb: UInt64) -> Double { Double(mb) / 1024 }
+/// 이 수까지는 탭으로 나란히 두고, 넘으면 목록에서 고르게 한다.
+private let maxTabs = 3
 
 struct WidgetActions {
     var pin: () -> Void = {}
@@ -56,7 +58,7 @@ struct WidgetView: View {
 
     private var node: NodeState { store.node }
     private var llm: LlmSnapshot { node.llm }
-    private var sheetOpen: Bool { store.menuOpen && !store.compact }
+    private var sheetOpen: Bool { store.sheet != .none && !store.compact }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -64,7 +66,7 @@ struct WidgetView: View {
             ZStack(alignment: .bottom) {
                 VStack(spacing: 8) {
                     banner
-                    if let remote = store.remote { tabs(remote) }
+                    if !store.remotes.isEmpty { deviceBar }
                     llmCard
                     metrics
                     if !store.compact { footer }
@@ -72,8 +74,12 @@ struct WidgetView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, store.compact ? 12 : 0)
                 if sheetOpen {
-                    Color.black.opacity(0.4).onTapGesture { store.menuOpen = false }
-                    ModelSheet(store: store)
+                    Color.black.opacity(0.4).onTapGesture { store.sheet = .none }
+                    switch store.sheet {
+                    case .models: ModelSheet(store: store)
+                    case .devices: DeviceSheet(store: store)
+                    case .none: EmptyView()
+                    }
                 }
             }
         }
@@ -95,7 +101,7 @@ struct WidgetView: View {
                 label: store.compact ? "자세히 보기" : "간단히 보기"
             ) {
                 store.compact.toggle()
-                store.menuOpen = false
+                store.sheet = .none
             }
             IconButton(symbol: store.pinned ? "pin.fill" : "pin", label: store.pinned ? "항상 위 끄기" : "항상 위에 표시", on: store.pinned) {
                 store.pinned.toggle()
@@ -125,21 +131,30 @@ struct WidgetView: View {
         .background(Palette.accentSoft, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func tabs(_ remote: NodeState) -> some View {
-        HStack(spacing: 4) {
-            tab(.local, store.local.name, online: nil)
-            tab(.remote, remote.name, online: remote.online)
+    @ViewBuilder private var deviceBar: some View {
+        let nodes = store.allNodes
+        if nodes.count > maxTabs {
+            DeviceSelectorBar(name: node.name, online: node.online, count: nodes.count) {
+                store.compact = false
+                store.sheet = .devices
+            }
+        } else {
+            HStack(spacing: 4) {
+                ForEach(nodes, id: \.id) { item in
+                    tab(item.id, item.node.name, online: item.id == .local ? nil : item.node.online)
+                }
+            }
+            .padding(3).frame(height: 36)
+            .background(Palette.track, in: RoundedRectangle(cornerRadius: 11))
         }
-        .padding(3).frame(height: 36)
-        .background(Palette.track, in: RoundedRectangle(cornerRadius: 11))
     }
 
-    private func tab(_ kind: NodeKind, _ name: String, online: Bool?) -> some View {
-        let on = store.active == kind
+    private func tab(_ which: ActiveNode, _ name: String, online: Bool?) -> some View {
+        let on = store.active == which
         return Button {
-            store.active = kind
+            store.active = which
             store.gpuIndex = 0
-            store.menuOpen = false
+            store.sheet = .none
         } label: {
             HStack(spacing: 6) {
                 Text(name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
@@ -165,10 +180,11 @@ struct WidgetView: View {
     private var detail: String {
         guard llm.vramUsedMb > 0 else {
             if llm.state != .offline { return "설치된 모델 \(llm.installed.count)개" }
-            return node.online ? "Ollama, LM Studio, llama.cpp, vLLM을 찾고 있습니다" : "에이전트 주소와 토큰을 확인해 주세요"
+            if !node.online { return node.error ?? "응답을 기다리는 중입니다" }
+            return "Ollama, LM Studio, llama.cpp, vLLM을 찾고 있습니다"
         }
         var text = String(format: "통합 메모리 %.1fGB", gb(llm.vramUsedMb))
-        if store.active == .remote {
+        if store.active != .local {
             text = String(format: "VRAM %.1f", gb(llm.vramUsedMb)) + (node.hw.vramTotalMb.map { String(format: " / %.1fGB", gb($0)) } ?? "GB")
         }
         if let ttl = llm.loaded.first?.ttlLabel, ttl.hasPrefix("~") { text += "  ·  \(ttl.dropFirst())까지 유지" }
@@ -193,6 +209,9 @@ struct WidgetView: View {
                 if let notice = node.visibleNotice {
                     Text(notice).font(.system(size: 11.5)).foregroundColor(Palette.danger).lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
+                } else if !node.online && node.error != nil {
+                    Text(detail).font(.system(size: 11.5)).foregroundColor(Palette.sub).lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     Text(detail).font(.system(size: 12.5)).foregroundColor(Palette.sub).lineLimit(1)
                 }
@@ -214,11 +233,11 @@ struct WidgetView: View {
             Button("잠시만 기다려 주세요") {}.buttonStyle(Filled(primary: false)).disabled(true).opacity(0.7)
         case .loaded where llm.canUnload:
             HStack(spacing: 8) {
-                Button("모델 변경") { store.menuOpen = true }.buttonStyle(Filled(primary: true))
+                Button("모델 변경") { store.sheet = .models }.buttonStyle(Filled(primary: true))
                 Button("내리기") { store.unloadAll() }.buttonStyle(Filled(primary: false)).frame(width: 92)
             }
         default:
-            Button("모델 선택") { store.menuOpen = true }.buttonStyle(Filled(primary: true))
+            Button("모델 선택") { store.sheet = .models }.buttonStyle(Filled(primary: true))
         }
     }
 
@@ -260,6 +279,101 @@ struct WidgetView: View {
     }
 }
 
+private struct DeviceSelectorBar: View {
+    let name: String
+    let online: Bool
+    let count: Int
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Circle().fill(online ? Palette.good : Palette.dim).frame(width: 7, height: 7)
+                Text(name).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Palette.text).lineLimit(1)
+                Spacer()
+                Text("장비 \(count)대").font(.system(size: 11.5)).foregroundColor(Palette.sub)
+                Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundColor(Palette.sub)
+            }
+            .padding(.horizontal, 14).frame(height: 36)
+            .background(hover ? Palette.fillHover : Palette.track, in: RoundedRectangle(cornerRadius: 11))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+    }
+}
+
+/// 아래에서 올라온 장비 목록. 장비마다 지금 쓰는 모델과 사용률을 한눈에 보여 준다.
+private struct DeviceSheet: View {
+    @ObservedObject var store: Store
+
+    var body: some View {
+        let nodes = store.allNodes
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("장비 선택").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Text("\(nodes.count)대").font(.system(size: 11.5)).foregroundColor(Palette.dim)
+                IconButton(symbol: "xmark", label: "닫기") { store.sheet = .none }
+            }
+            .padding(.leading, 20).padding(.trailing, 14).frame(height: 50)
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(nodes, id: \.id) { item in
+                        DeviceRow(node: item.node, selected: item.id == store.active) {
+                            store.active = item.id
+                            store.gpuIndex = 0
+                            store.sheet = .none
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+            }
+            .frame(height: CGFloat(min(max(nodes.count, 1), 5)) * 40)
+            .padding(.bottom, 10)
+        }
+        .background(Palette.card)
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+private struct DeviceRow: View {
+    let node: NodeState
+    let selected: Bool
+    let pick: () -> Void
+    @State private var hover = false
+
+    private var info: String {
+        guard node.online else { return "연결 안 됨" }
+        let usage = node.hw.gpus.first?.pct.map { "GPU \($0)%" } ?? "CPU \(node.hw.cpuPct)%"
+        switch node.llm.state {
+        case .loaded: return "\(node.llm.title ?? "")  ·  \(usage)"
+        default: return "\(node.llm.state.label)  ·  \(usage)"
+        }
+    }
+
+    var body: some View {
+        Button(action: pick) {
+            HStack(spacing: 8) {
+                Circle().fill(node.online ? node.llm.state.color : Palette.dim).frame(width: 7, height: 7)
+                Text(node.name).font(.system(size: 12.5, weight: selected ? .semibold : .regular)).lineLimit(1)
+                Spacer()
+                Text(info).font(.system(size: 11.5)).foregroundColor(selected ? Palette.accentText : Palette.dim).lineLimit(1)
+                if selected {
+                    Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                }
+            }
+            .foregroundColor(selected ? Palette.accentText : Palette.text)
+            .padding(.horizontal, 12).frame(height: 38)
+            .background(selected ? Palette.accentSoft : hover ? Palette.fill : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+    }
+}
+
 /// 아래에서 올라온 모델 목록. 바깥을 누르면 닫힌다.
 private struct ModelSheet: View {
     @ObservedObject var store: Store
@@ -273,7 +387,7 @@ private struct ModelSheet: View {
                 Text("모델 선택").font(.system(size: 14, weight: .semibold))
                 Spacer()
                 Text("\(models.count)개 설치됨").font(.system(size: 11.5)).foregroundColor(Palette.dim)
-                IconButton(symbol: "xmark", label: "닫기") { store.menuOpen = false }
+                IconButton(symbol: "xmark", label: "닫기") { store.sheet = .none }
             }
             .padding(.leading, 20).padding(.trailing, 14).frame(height: 50)
             ScrollView {
@@ -426,33 +540,86 @@ private struct Filled: ButtonStyle {
 }
 
 struct SettingsView: View {
+    @ObservedObject var store: Store
     @AppStorage(Key.ollamaURL) private var ollama = ""
     @AppStorage(Key.lmStudioURL) private var lmStudio = ""
     @AppStorage(Key.lmStudioToken) private var lmToken = ""
     @AppStorage(Key.llamaCppURL) private var llama = ""
     @AppStorage(Key.vllmURL) private var vllm = ""
-    @AppStorage(Key.remoteName) private var remoteName = ""
-    @AppStorage(Key.remoteURL) private var remoteURL = ""
-    @AppStorage(Key.remoteToken) private var remoteToken = ""
+    @AppStorage(Key.share) private var share = false
     @AppStorage(Key.swapUnload) private var swap = true
     @AppStorage(Key.checkUpdates) private var updates = true
     @AppStorage(Key.theme) private var theme = "auto"
+    @State private var devices: [Device] = Config.devices()
+    @State private var newCode = ""
+    @State private var codeError: String?
+    @State private var copyStatus: (ok: Bool, text: String)?
     @State private var login = LoginItem.isOn
     @State private var loginError: String?
 
     var body: some View {
         Form {
+            Section("함께 볼 장비") {
+                if devices.isEmpty {
+                    Text("등록된 다른 장비가 없습니다. 다른 장비에서 복사한 연결 코드를 아래에 붙여 넣으세요.")
+                        .font(.caption).foregroundColor(.secondary)
+                }
+                ForEach(devices) { d in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(d.name).font(.system(size: 13, weight: .medium))
+                            Text(d.addr).font(.caption).foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button("삭제") { removeDevice(d) }
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("연결 코드", text: $newCode, prompt: Text("nodypulse://…"))
+                        .labelsHidden()
+                        .onSubmit { addDevice() }
+                    Button("추가") { addDevice() }
+                        .disabled(newCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let codeError {
+                    Text(codeError).foregroundColor(Palette.danger).font(.caption)
+                }
+            }
+            Section("이 Mac 공유") {
+                Toggle("다른 장비에서 이 Mac을 보고 모델을 바꿀 수 있게 허용", isOn: $share)
+                    .onChange(of: share) { on in
+                        copyStatus = nil
+                        store.syncShare {
+                            if on {
+                                let res = store.copyConnectionCode()
+                                copyStatus = (res.ok, res.message)
+                            }
+                        }
+                    }
+                Text("켜면 연결 코드가 복사됩니다. 그 코드를 다른 장비의 설정에 붙여 넣으세요. 같은 공유기나 Tailscale 안에서만 연결됩니다.")
+                    .font(.caption).foregroundColor(.secondary)
+                HStack {
+                    Button("연결 코드 복사") {
+                        let res = store.copyConnectionCode()
+                        copyStatus = (res.ok, res.message)
+                    }
+                    .disabled(!store.isSharing)
+                    Spacer()
+                }
+                if let err = store.shareError {
+                    Text(err).foregroundColor(Palette.danger).font(.caption)
+                } else if let copyStatus {
+                    Text(copyStatus.text)
+                        .foregroundColor(copyStatus.ok ? Palette.accentText : Palette.danger)
+                        .font(.caption)
+                }
+            }
             Section("로컬 LLM 서버") {
                 TextField("Ollama", text: $ollama)
                 TextField("LM Studio", text: $lmStudio)
                 SecureField("LM Studio 토큰", text: $lmToken)
                 TextField("llama.cpp", text: $llama)
                 TextField("vLLM", text: $vllm)
-            }
-            Section("원격 장비") {
-                TextField("이름", text: $remoteName)
-                TextField("에이전트 주소", text: $remoteURL, prompt: Text("http://100.x.y.z:19434"))
-                SecureField("에이전트 토큰", text: $remoteToken)
             }
             Section("동작") {
                 Picker("화면 모드", selection: $theme) {
@@ -469,9 +636,33 @@ struct SettingsView: View {
                     }
                 if let loginError { Text(loginError).foregroundColor(Palette.danger).font(.caption) }
             }
-            Text("바꾸면 몇 초 안에 바로 반영됩니다.").font(.caption).foregroundColor(.secondary)
+            Text("바꾸면 바로 반영됩니다. 연결 코드를 아는 사람은 이 Mac의 모델을 바꿀 수 있으니 공개하지 마세요.")
+                .font(.caption).foregroundColor(.secondary)
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 620)
+        .frame(width: 480, height: 680)
+        .onAppear { devices = Config.devices() }
+    }
+
+    private func addDevice() {
+        let trimmed = newCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        switch Device.parse(trimmed) {
+        case let .success(d):
+            devices.removeAll { $0.addr == d.addr }
+            devices.append(d)
+            Config.setDevices(devices)
+            newCode = ""
+            codeError = nil
+            store.reloadSettings(force: true)
+        case let .failure(err):
+            codeError = err.localizedDescription
+        }
+    }
+
+    private func removeDevice(_ d: Device) {
+        devices.removeAll { $0.addr == d.addr }
+        Config.setDevices(devices)
+        store.reloadSettings(force: true)
     }
 }

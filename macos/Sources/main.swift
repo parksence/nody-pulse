@@ -40,14 +40,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.onChange = { [weak self] in self?.updateStatusItem() }
         store.start()
         panel.orderFront(nil)
-        applyTheme()
-        NotificationCenter.default.addObserver(self, selector: #selector(applyTheme), name: UserDefaults.didChangeNotification, object: nil)
+        applySettings()
+        NotificationCenter.default.addObserver(self, selector: #selector(applySettings), name: UserDefaults.didChangeNotification, object: nil)
     }
 
-    @objc private func applyTheme() {
+    @objc private func applySettings() {
         let name: NSAppearance.Name? = ["light": .aqua, "dark": .darkAqua][Config.text(Key.theme)]
-        guard NSApp.appearance?.name != name else { return }
-        NSApp.appearance = name.flatMap(NSAppearance.init(named:))
+        if NSApp.appearance?.name != name {
+            NSApp.appearance = name.flatMap(NSAppearance.init(named:))
+        }
+        store.reloadSettings()
     }
 
     // MARK: 업데이트
@@ -60,6 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// 받아 둔 새 버전은 그냥 종료할 때도 바꿔 두어, 다음에 켤 때 바로 쓰게 한다.
     func applicationWillTerminate(_ notification: Notification) {
+        store.stopShare()
         do { try store.updater.install() } catch {
             show("업데이트를 적용하지 못해 지금 버전을 그대로 씁니다", error.localizedDescription)
         }
@@ -68,6 +71,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func checkUpdate() {
         Task { show("업데이트", await store.checkUpdate()) }
+    }
+
+    @objc private func copyShareCode() {
+        let res = store.copyConnectionCode()
+        show(res.ok ? "연결 코드를 복사했습니다" : "연결 코드", res.message)
     }
 
     private func show(_ title: String, _ text: String) {
@@ -145,6 +153,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if store.update != .none { menu.addItem(.separator()) }
         add(panel.isVisible ? "위젯 숨기기" : "위젯 보이기", #selector(togglePanel), to: menu)
+        if !store.remotes.isEmpty {
+            let devicesMenu = NSMenu()
+            for item in store.allNodes {
+                add(item.node.name, #selector(pickDevice), to: devicesMenu, on: item.id == store.active, value: item.id)
+            }
+            add("장비 선택", nil, to: menu)
+            menu.items.last?.submenu = devicesMenu
+        }
         let models = NSMenu()
         let llm = store.node.llm
         for m in llm.installed {
@@ -157,10 +173,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         add(store.local.llm.ollamaOnline ? "Ollama 중지" : "Ollama 시작", #selector(toggleOllama), to: menu)
         menu.addItem(.separator())
         add("로그인할 때 함께 실행", #selector(toggleLogin), to: menu, on: LoginItem.isOn)
+        if store.isSharing {
+            add("이 Mac의 연결 코드 복사", #selector(copyShareCode), to: menu)
+        }
         add("설정…", #selector(openSettings), to: menu)
         add("업데이트 확인", #selector(checkUpdate), to: menu)
         add("종료", #selector(quit), to: menu)
         return menu
+    }
+
+    @objc private func pickDevice(_ item: NSMenuItem) {
+        if let which = item.representedObject as? ActiveNode {
+            store.active = which
+            store.gpuIndex = 0
+            store.sheet = .none
+        }
     }
 
     @objc private func pickModel(_ item: NSMenuItem) {
@@ -178,7 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func openSettings() {
         if settings == nil {
-            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView()))
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(store: store)))
             w.title = "Nody Pulse 설정"
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
@@ -255,7 +282,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.orderOut(nil)
         } else {
             panel.orderFront(nil)
-            Task { await store.refreshLlm(force: true) }
+            Task {
+                await store.refreshLlm(force: true)
+                await store.refreshRemotes(force: true)
+            }
         }
     }
 }

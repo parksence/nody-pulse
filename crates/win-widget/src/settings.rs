@@ -2,7 +2,9 @@
 
 use crate::platform;
 use crate::state::AppShared;
+use nody_pulse_agent::share::Reach;
 use nody_pulse_core::config::AppConfig;
+use nody_pulse_core::device::Device;
 use std::cell::RefCell;
 use std::sync::Arc;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -11,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, GetSysColorBrush, COLOR_WINDOW, HFONT, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
+use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED, EM_SETCUEBANNER};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -20,7 +22,12 @@ const ID_SAVE: usize = 1; // IDOK. Enter 키로도 저장된다.
 const ID_CANCEL: usize = 2; // IDCANCEL. Esc 키로도 닫힌다.
 const ID_FIELD: usize = 100;
 const ID_CHECK: usize = 200;
+const ID_CODE: usize = 150;
+const ID_DEVICES: usize = 151;
 const ID_THEME: usize = 300;
+const ID_ADD: usize = 310;
+const ID_REMOVE: usize = 311;
+const ID_COPY: usize = 312;
 
 const THEMES: [(&str, PCWSTR); 3] =
     [("auto", w!("Windows 설정에 맞춤")), ("light", w!("밝게")), ("dark", w!("어둡게"))];
@@ -46,15 +53,12 @@ fn number(v: &str, min: u32, max: u32, msg: &'static str) -> Result<u32, &'stati
     v.trim().parse().ok().filter(|n| (min..=max).contains(n)).ok_or(msg)
 }
 
-const FIELDS: [Field; 11] = [
+const FIELDS: [Field; 8] = [
     Field { label: "Ollama", get: |c| c.ollama_url.clone(), set: |c, v| { c.ollama_url = url(v)?; Ok(()) }, secret: false },
     Field { label: "LM Studio", get: |c| c.lm_studio_url.clone(), set: |c, v| { c.lm_studio_url = url(v)?; Ok(()) }, secret: false },
     Field { label: "LM Studio 토큰", get: |c| c.lm_studio_token.clone(), set: |c, v| { c.lm_studio_token = v.trim().into(); Ok(()) }, secret: true },
     Field { label: "llama.cpp", get: |c| c.llama_cpp_url.clone(), set: |c, v| { c.llama_cpp_url = url(v)?; Ok(()) }, secret: false },
     Field { label: "vLLM", get: |c| c.vllm_url.clone(), set: |c, v| { c.vllm_url = url(v)?; Ok(()) }, secret: false },
-    Field { label: "이름", get: |c| c.remote_node_name.clone(), set: |c, v| { c.remote_node_name = v.trim().into(); Ok(()) }, secret: false },
-    Field { label: "에이전트 주소", get: |c| c.remote_agent_url.clone(), set: |c, v| { c.remote_agent_url = url(v)?; Ok(()) }, secret: false },
-    Field { label: "에이전트 토큰", get: |c| c.remote_agent_token.clone(), set: |c, v| { c.remote_agent_token = v.trim().into(); Ok(()) }, secret: true },
     Field {
         label: "배율 (0은 자동)",
         get: |c| c.ui_scale.to_string(),
@@ -72,15 +76,16 @@ const FIELDS: [Field; 11] = [
     Field { label: "VRAM 사용률 (%)", get: |c| c.vram_alert_pct.to_string(), set: |c, v| { c.vram_alert_pct = number(v, 50, 100, "VRAM 알림은 50~100 사이로 적어 주세요.")?; Ok(()) }, secret: false },
 ];
 
-const CHECKS: [PCWSTR; 4] = [
+const CHECKS: [PCWSTR; 5] = [
     w!("모델을 바꿀 때 기존 모델을 먼저 내리기"),
     w!("기준을 넘으면 알림 받기"),
     w!("새 버전 자동으로 받아 두기"),
     w!("Windows를 시작할 때 함께 실행"),
+    w!("다른 장비에서 이 PC를 보고 모델을 바꿀 수 있게 허용"),
 ];
 
-fn check_states(c: &AppConfig) -> [bool; 4] {
-    [c.auto_swap_unload, c.alerts, c.check_updates, platform::autostart_enabled()]
+fn check_states(c: &AppConfig) -> [bool; 5] {
+    [c.auto_swap_unload, c.alerts, c.check_updates, platform::autostart_enabled(), c.share]
 }
 
 #[derive(Clone, Copy)]
@@ -88,17 +93,22 @@ enum Row {
     Field(usize),
     Theme,
     Check(usize),
+    /// 등록한 장비 목록과 추가·삭제
+    Devices,
+    /// 연결 코드 복사
+    Share,
 }
 
 /// 왼쪽 단과 오른쪽 단의 구역. FIELDS 순서대로 배치해야 edits의 순서도 맞는다.
 type Sections = &'static [(&'static str, &'static [Row])];
 const LEFT: Sections = &[
     ("로컬 LLM 서버", &[Row::Field(0), Row::Field(1), Row::Field(2), Row::Field(3), Row::Field(4)]),
-    ("원격 장비", &[Row::Field(5), Row::Field(6), Row::Field(7)]),
+    ("화면", &[Row::Theme, Row::Field(5)]),
+    ("알림", &[Row::Field(6), Row::Field(7), Row::Check(1)]),
 ];
 const RIGHT: Sections = &[
-    ("화면", &[Row::Theme, Row::Field(8)]),
-    ("알림", &[Row::Field(9), Row::Field(10), Row::Check(1)]),
+    ("함께 볼 장비", &[Row::Devices]),
+    ("이 PC 공유", &[Row::Check(4), Row::Share]),
     ("동작", &[Row::Check(0), Row::Check(2), Row::Check(3)]),
 ];
 
@@ -108,6 +118,9 @@ struct Dialog {
     edits: Vec<HWND>,
     checks: Vec<HWND>,
     theme: HWND,
+    code: HWND,
+    list: HWND,
+    devices: Vec<Device>,
     fonts: [HFONT; 2],
 }
 
@@ -174,7 +187,7 @@ unsafe fn create(shared: &Arc<AppShared>) -> windows::core::Result<()> {
     let cfg = shared.config();
     let states = check_states(&cfg);
     let (mut edits, mut checks) = (Vec::new(), vec![HWND::default(); CHECKS.len()]);
-    let mut theme = HWND::default();
+    let (mut theme, mut code, mut list) = (HWND::default(), HWND::default(), HWND::default());
     let mut bottom = 0;
     for (x, sections) in [(24, LEFT), (396, RIGHT)] {
         let mut y = 20;
@@ -202,6 +215,25 @@ unsafe fn create(shared: &Arc<AppShared>) -> windows::core::Result<()> {
                         SendMessageW(theme, CB_SETCURSEL, WPARAM(now), LPARAM(0));
                         y += 33;
                     }
+                    Row::Devices => {
+                        let style = tab | WS_VSCROLL.0 | LBS_NOINTEGRALHEIGHT as u32;
+                        list = child(w!("LISTBOX"), &HSTRING::new(), style, ID_DEVICES, body, (x, y, 252, 88))?;
+                        child(w!("BUTTON"), &"삭제".into(), tab, ID_REMOVE, body, (x + 260, y, 80, 27))?;
+                        y += 96;
+                        code = child(w!("EDIT"), &HSTRING::new(), tab | ES_AUTOHSCROLL as u32, ID_CODE, body, (x, y, 252, 25))?;
+                        let hint = HSTRING::from("연결 코드 붙여 넣기 (nodypulse://…)");
+                        SendMessageW(code, EM_SETCUEBANNER, WPARAM(1), LPARAM(hint.as_ptr() as isize));
+                        child(w!("BUTTON"), &"추가".into(), tab, ID_ADD, body, (x + 260, y - 1, 80, 27))?;
+                        y += 33;
+                    }
+                    Row::Share => {
+                        let note = "켜고 저장하면 연결 코드가 복사됩니다. 그 코드를 다른 장비의 설정에 붙여 넣으세요. 같은 공유기나 Tailscale 안에서만 연결됩니다.";
+                        child(w!("STATIC"), &note.into(), 0, 0, body, (x, y + 2, 340, 52))?;
+                        y += 58;
+                        let off = if cfg.share { 0 } else { WS_DISABLED.0 };
+                        child(w!("BUTTON"), &"연결 코드 복사".into(), tab | off, ID_COPY, body, (x, y, 130, 28))?;
+                        y += 34;
+                    }
                     Row::Check(i) => {
                         let text = HSTRING::from_wide(CHECKS[i].as_wide())?;
                         let c = child(w!("BUTTON"), &text, tab | BS_AUTOCHECKBOX as u32, ID_CHECK + i, body, (x, y, 340, 24))?;
@@ -227,7 +259,8 @@ unsafe fn create(shared: &Arc<AppShared>) -> windows::core::Result<()> {
     SetWindowPos(hwnd, HWND_TOPMOST, x, top, w, h, SWP_SHOWWINDOW)?;
 
     let first = edits[0];
-    DIALOG.with(|d| *d.borrow_mut() = Some(Dialog { shared: Arc::clone(shared), hwnd, edits, checks, theme, fonts: [body, heading] }));
+    DIALOG.with(|d| *d.borrow_mut() = Some(Dialog { shared: Arc::clone(shared), hwnd, edits, checks, theme, code, list, devices: cfg.device_list(), fonts: [body, heading] }));
+    fill_devices();
     let _ = SetFocus(first);
     Ok(())
 }
@@ -238,7 +271,88 @@ unsafe fn text_of(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+unsafe fn fill_devices() {
+    let Some((list, names)) = DIALOG.with(|d| {
+        d.borrow().as_ref().map(|d| (d.list, d.devices.iter().map(|d| format!("{}  ({})", d.name, d.addr)).collect::<Vec<_>>()))
+    }) else {
+        return;
+    };
+    SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+    for name in names {
+        SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(HSTRING::from(name).as_ptr() as isize));
+    }
+}
+
+/// 입력한 연결 코드를 목록에 넣는다. 코드가 잘못됐으면 안내하고 false를 돌려준다.
+unsafe fn add_device(hwnd: HWND) -> bool {
+    let Some(code) = DIALOG.with(|d| d.borrow().as_ref().map(|d| d.code)) else { return false };
+    let text = text_of(code);
+    if text.trim().is_empty() {
+        return true;
+    }
+    match Device::parse(&text) {
+        Ok(device) => {
+            DIALOG.with(|d| {
+                if let Some(d) = d.borrow_mut().as_mut() {
+                    // 같은 주소를 다시 넣으면 새 코드로 바꾼다.
+                    d.devices.retain(|o| o.addr != device.addr);
+                    d.devices.push(device);
+                }
+            });
+            let _ = SetWindowTextW(code, w!(""));
+            fill_devices();
+            true
+        }
+        Err(msg) => {
+            MessageBoxW(hwnd, &HSTRING::from(msg), w!("설정을 확인해 주세요"), MB_OK | MB_ICONWARNING);
+            let _ = SetFocus(code);
+            false
+        }
+    }
+}
+
+unsafe fn remove_device() {
+    let Some(list) = DIALOG.with(|d| d.borrow().as_ref().map(|d| d.list)) else { return };
+    let at = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+    DIALOG.with(|d| {
+        if let Some(d) = d.borrow_mut().as_mut() {
+            if at >= 0 && (at as usize) < d.devices.len() {
+                d.devices.remove(at as usize);
+            }
+        }
+    });
+    fill_devices();
+}
+
+/// 연결 코드를 클립보드에 넣고 어떻게 쓰는지 알려 준다.
+pub fn copy_code(shared: &AppShared, owner: HWND) {
+    let (title, text, icon) = match shared.connection_code() {
+        None if !shared.is_sharing_active() => (w!("연결 코드"), "공유 서버가 켜져 있지 않습니다. 포트가 이미 사용 중인지 확인해 주세요.", MB_ICONWARNING),
+        None => (w!("연결 코드"), "이 PC의 네트워크 주소를 찾지 못했습니다. 인터넷 연결을 확인해 주세요.", MB_ICONWARNING),
+        Some((code, reach)) => match (platform::copy_text(owner, &code), reach) {
+            (Err(_), _) => (w!("연결 코드"), "클립보드에 복사하지 못했습니다. 잠시 뒤 다시 시도해 주세요.", MB_ICONWARNING),
+            (Ok(()), Reach::Tailscale) => (
+                w!("연결 코드를 복사했습니다"),
+                "다른 장비의 Nody Pulse 설정에서 '함께 볼 장비'에 붙여 넣으세요.\n같은 Tailscale 네트워크라면 밖에서도 연결됩니다.\n\n이 코드를 아는 사람은 이 PC의 모델을 바꿀 수 있으니 공개하지 마세요.",
+                MB_ICONINFORMATION,
+            ),
+            (Ok(()), Reach::LocalNetwork) => (
+                w!("연결 코드를 복사했습니다"),
+                "다른 장비의 Nody Pulse 설정에서 '함께 볼 장비'에 붙여 넣으세요.\n같은 공유기 안에서만 연결됩니다. Windows 방화벽이 물으면 허용해 주세요.\n\n이 코드를 아는 사람은 이 PC의 모델을 바꿀 수 있으니 공개하지 마세요.",
+                MB_ICONINFORMATION,
+            ),
+        },
+    };
+    unsafe {
+        MessageBoxW(owner, &HSTRING::from(text), title, MB_OK | icon | MB_TOPMOST);
+    }
+}
+
 unsafe fn save(hwnd: HWND) {
+    // 코드를 붙여 넣고 '추가'를 누르지 않은 채 저장해도 등록한다.
+    if !add_device(hwnd) {
+        return;
+    }
     let Some((shared, edits, checks, theme)) = DIALOG
         .with(|d| d.borrow().as_ref().map(|d| (Arc::clone(&d.shared), d.edits.clone(), d.checks.clone(), d.theme)))
     else {
@@ -257,14 +371,20 @@ unsafe fn save(hwnd: HWND) {
     cfg.auto_swap_unload = on(0);
     cfg.alerts = on(1);
     cfg.check_updates = on(2);
+    cfg.share = on(4);
+    cfg.devices = DIALOG.with(|d| d.borrow().as_ref().map(|d| d.devices.iter().map(Device::code).collect())).unwrap_or_default();
     let picked = SendMessageW(theme, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
     cfg.theme = THEMES.get(picked).unwrap_or(&THEMES[0]).0.into();
     if let Err(e) = platform::set_autostart(on(3)).and_then(|()| cfg.save(&shared.config_path)) {
         MessageBoxW(hwnd, &HSTRING::from(e), w!("저장하지 못했습니다"), MB_OK | MB_ICONERROR);
         return;
     }
+    let newly_shared = cfg.share && !shared.config().share;
     shared.apply_config(cfg);
     let _ = DestroyWindow(hwnd);
+    if newly_shared && shared.is_sharing_active() {
+        copy_code(&shared, HWND::default());
+    }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -272,6 +392,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_COMMAND => {
             match wparam.0 & 0xFFFF {
                 ID_SAVE => save(hwnd),
+                ID_ADD => {
+                    add_device(hwnd);
+                }
+                ID_REMOVE => remove_device(),
+                ID_COPY => {
+                    if let Some(s) = DIALOG.with(|d| d.borrow().as_ref().map(|d| Arc::clone(&d.shared))) {
+                        copy_code(&s, hwnd);
+                    }
+                }
                 ID_CANCEL => {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -300,8 +429,7 @@ mod tests {
     #[test]
     fn every_field_round_trips_and_validates() {
         let src = AppConfig {
-            remote_agent_url: "http://100.1.2.3:19434".into(),
-            remote_agent_token: "secret".into(),
+            lm_studio_token: "secret".into(),
             ui_scale: 1.5,
             gpu_temp_alert_c: 77,
             ..Default::default()
@@ -319,6 +447,6 @@ mod tests {
             .collect();
         assert_eq!(placed, (0..FIELDS.len()).collect::<Vec<_>>());
         assert!((FIELDS[0].set)(&mut out, "localhost:11434").is_err());
-        assert!((FIELDS[8].set)(&mut out, "9").is_err());
+        assert!((FIELDS[5].set)(&mut out, "9").is_err());
     }
 }

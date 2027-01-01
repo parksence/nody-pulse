@@ -169,10 +169,6 @@ pub struct NodeSnapshot {
     pub latency_ms: Option<u32>,
     pub hw: HwSnapshot,
     pub llm: LlmSnapshot,
-    pub bridge_title: String,
-    pub bridge_status: String,
-    pub bridge_left: String,
-    pub bridge_right: String,
     pub self_ram_kb: u64,
 }
 
@@ -190,10 +186,6 @@ impl NodeSnapshot {
             latency_ms: Some(0),
             hw: HwSnapshot::default(),
             llm: LlmSnapshot::default(),
-            bridge_title: "원격 장비".to_string(),
-            bridge_status: "사용 안 함".to_string(),
-            bridge_left: "설정에서 에이전트 주소를 넣으면 연결됩니다".to_string(),
-            bridge_right: String::new(),
             self_ram_kb: 0,
         }
     }
@@ -205,10 +197,6 @@ impl NodeSnapshot {
             latency_ms: None,
             hw: HwSnapshot::default(),
             llm: LlmSnapshot::default(),
-            bridge_title: "원격 에이전트".to_string(),
-            bridge_status: "연결 안 됨".to_string(),
-            bridge_left: "에이전트 응답을 기다리는 중".to_string(),
-            bridge_right: String::new(),
             self_ram_kb: 0,
         }
     }

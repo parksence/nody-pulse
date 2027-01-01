@@ -1,64 +1,45 @@
-//! 다른 장비의 위젯에 이 장비의 상태를 보여 주고 모델 교체 요청을 받는 작은 HTTP 서버.
+//! 화면 없이 이 장비의 상태를 보여 주는 프로그램. 리눅스 서버처럼 위젯을 띄울 수 없는 곳에서 쓴다.
+//!
+//! `--share`를 붙이면 토큰을 만들어 저장하고, 다른 장비에 등록할 연결 코드를 출력한다.
 
+use nody_pulse_agent::share::{self, Reach, DEFAULT_PORT};
+use nody_pulse_agent::{Options, Server};
 use nody_pulse_core::config::AppConfig;
-use nody_pulse_core::llm::{Endpoints, LlmControl, LlmMonitor};
-use nody_pulse_core::model::{LlmSnapshot, LlmState, NodeSnapshot, Provider};
-use nody_pulse_telemetry::Sampler;
-use serde::Deserialize;
+use nody_pulse_core::llm::Endpoints;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
-/// 여러 위젯이 동시에 물어도 이 간격보다 자주 측정하지 않는다.
-const MIN_SAMPLE_GAP: Duration = Duration::from_millis(900);
-
-struct Collector {
-    sampler: Sampler,
-    monitor: LlmMonitor,
-    last: Option<(Instant, NodeSnapshot)>,
-}
-
-struct Agent {
-    name: String,
-    token: String,
-    endpoints: Endpoints,
-    control: LlmControl,
-    collector: Mutex<Collector>,
-    /// 지금 올리고 있는 모델 이름
-    loading: Mutex<Option<String>>,
-}
-
-#[derive(Deserialize)]
-struct LoadBody {
-    model: String,
-    provider: Option<Provider>,
-}
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
 fn env(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
 fn main() {
-    let cfg = AppConfig::default();
-    let bind = env("NODY_PULSE_BIND", "127.0.0.1:19434");
-    let token = env("NODY_PULSE_TOKEN", "").trim().to_string();
-    let Ok(addr) = bind.parse::<SocketAddr>() else {
-        eprintln!("NODY_PULSE_BIND는 'IP:포트' 형식이어야 합니다: {bind}");
-        std::process::exit(2);
-    };
-    if !addr.ip().is_loopback() && token.len() < 16 {
-        eprintln!(
-            "{bind}은 다른 장비에서 접속할 수 있는 주소입니다.\n\
-             NODY_PULSE_TOKEN에 16자 이상의 임의 문자열을 넣고, 위젯 설정에도 같은 값을 적어 주세요."
-        );
+    if let Err(e) = run() {
+        eprintln!("{e}");
         std::process::exit(2);
     }
+}
 
-    let agent = Arc::new(Agent {
-        name: env("NODY_PULSE_NAME", default_node_name()),
-        token,
+fn run() -> Result<(), String> {
+    let has = |flag: &str| std::env::args().skip(1).any(|a| a == flag);
+    let sharing = has("--share");
+    let default_bind = if sharing { format!("0.0.0.0:{DEFAULT_PORT}") } else { format!("127.0.0.1:{DEFAULT_PORT}") };
+    let bind = env("NODY_PULSE_BIND", &default_bind);
+    let bind: SocketAddr = bind.parse().map_err(|_| format!("NODY_PULSE_BIND는 'IP:포트' 형식이어야 합니다: {bind}"))?;
+    let mut token = env("NODY_PULSE_TOKEN", "").trim().to_string();
+    if token.is_empty() && sharing {
+        token = saved_token()?;
+    }
+    let name = match env("NODY_PULSE_NAME", "") {
+        n if n.trim().is_empty() => share::computer_name(),
+        n => n,
+    };
+    let cfg = AppConfig::default();
+    let server = Server::start(Options {
+        name: name.clone(),
+        token: token.clone(),
+        bind,
         endpoints: Endpoints {
             ollama: env("OLLAMA_URL", &cfg.ollama_url),
             lm_studio: env("LM_STUDIO_URL", &cfg.lm_studio_url),
@@ -66,269 +47,58 @@ fn main() {
             llama_cpp: env("LLAMA_CPP_URL", &cfg.llama_cpp_url),
             vllm: env("VLLM_URL", &cfg.vllm_url),
         },
-        control: LlmControl::new(),
-        collector: Mutex::new(Collector { sampler: Sampler::new(), monitor: LlmMonitor::new(), last: None }),
-        loading: Mutex::new(None),
-    });
+    })?;
 
-    let listener = match TcpListener::bind(addr) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("{bind}을 열 수 없습니다: {e}");
-            std::process::exit(1);
+    println!("nody-pulse-agent {} - http://{bind} ({name})", env!("CARGO_PKG_VERSION"));
+    if sharing {
+        match share::connection_code(&name, &token, server.port()) {
+            Some((code, reach)) => {
+                println!("연결 코드: {code}");
+                println!("{}", match reach {
+                    Reach::Tailscale => "Tailscale 주소입니다. 같은 Tailscale 네트워크의 장비에서 연결됩니다.",
+                    Reach::LocalNetwork => "같은 공유기나 사내망 안의 장비에서만 연결됩니다.",
+                });
+                println!("이 코드를 아는 사람은 상태를 보고 모델을 바꿀 수 있으니 공개하지 마세요.");
+            }
+            None => println!("네트워크 주소를 찾지 못해 연결 코드를 만들지 못했습니다."),
         }
-    };
-    println!("nody-pulse-agent {} - http://{bind} ({})", env!("CARGO_PKG_VERSION"), agent.name);
-
-    for stream in listener.incoming().flatten() {
-        let agent = Arc::clone(&agent);
-        std::thread::spawn(move || handle(stream, &agent));
     }
-}
+    let _ = std::io::stdout().flush();
 
-fn default_node_name() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "Mac",
-        "windows" => "Windows PC",
-        _ => "Linux",
-    }
-}
-
-fn handle(mut stream: TcpStream, agent: &Agent) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let Some(req) = read_request(&mut stream) else { return };
-    let (status, body) = match authorize(&req, &agent.token) {
-        Err((status, msg)) => (status, error_json(msg)),
-        Ok(()) => route(&req, agent),
-    };
-    let reason = if status == 200 { "OK" } else { "Error" };
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-}
-
-fn error_json(msg: &str) -> String {
-    serde_json::json!({"ok": false, "error": msg}).to_string()
-}
-
-fn authorize(req: &Request, token: &str) -> Result<(), (u16, &'static str)> {
-    // 웹 페이지가 브라우저를 통해 로컬 에이전트를 조작하지 못하게 한다. 위젯은 Origin을 보내지 않는다.
-    if req.header("origin").is_some() {
-        return Err((403, "브라우저에서 온 요청은 받지 않습니다"));
-    }
-    if token.is_empty() {
+    // 앱이 띄운 경우, 앱이 끝나 입력이 닫히면 함께 끝난다.
+    if has("--until-stdin-closes") {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
         return Ok(());
     }
-    let given = req.header("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
-    if same_secret(given.as_bytes(), token.as_bytes()) {
-        Ok(())
-    } else {
-        Err((401, "에이전트 토큰이 맞지 않습니다"))
+    loop {
+        std::thread::park();
     }
 }
 
-/// 비교에 걸리는 시간으로 토큰을 추측하지 못하게 끝까지 비교한다.
-fn same_secret(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+/// 다시 실행해도 연결 코드가 바뀌지 않도록 토큰을 사용자 폴더에 둔다.
+fn saved_token() -> Result<String, String> {
+    let home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })?;
+        Some(PathBuf::from(home).join(".config"))
+    });
+    let dir = home.ok_or("사용자 폴더를 찾을 수 없습니다")?.join("nody-pulse");
+    let path = dir.join("agent-token");
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        if t.trim().len() >= nody_pulse_agent::MIN_TOKEN {
+            return Ok(t.trim().to_string());
+        }
+    }
+    let token = share::random_token()?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    write_private(&path, &token).map_err(|e| format!("토큰을 저장하지 못했습니다: {e}"))?;
+    Ok(token)
 }
 
-fn route(req: &Request, agent: &Agent) -> (u16, String) {
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/metrics" | "/") => {
-            (200, serde_json::to_string(&agent.snapshot()).unwrap_or_else(|_| "{}".to_string()))
-        }
-        ("POST", "/llm/load") => match serde_json::from_str::<LoadBody>(&req.body) {
-            Ok(body) => reply(agent.load(body)),
-            Err(_) => (400, error_json("요청 형식이 잘못됐습니다")),
-        },
-        ("POST", "/llm/unload") => {
-            let loaded = agent.snapshot().llm.loaded;
-            let result = agent.control.unload(&agent.endpoints, &loaded);
-            agent.forget_sample();
-            reply(result)
-        }
-        _ => (404, error_json("없는 주소입니다")),
-    }
-}
-
-fn reply(result: Result<(), String>) -> (u16, String) {
-    match result {
-        Ok(()) => (200, r#"{"ok":true}"#.to_string()),
-        Err(e) => (500, error_json(&e)),
-    }
-}
-
-impl Agent {
-    fn snapshot(&self) -> NodeSnapshot {
-        let mut c = self.collector.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = c.last.as_ref().filter(|(t, _)| t.elapsed() < MIN_SAMPLE_GAP).map(|(_, s)| s.clone());
-        let mut snap = match fresh {
-            Some(s) => s,
-            None => {
-                let hw = c.sampler.sample();
-                let llm: LlmSnapshot = c.monitor.poll(&self.endpoints, hw.vram_total_mb.unwrap_or(0), false);
-                let s = NodeSnapshot {
-                    name: self.name.clone(),
-                    online: true,
-                    hw,
-                    llm,
-                    bridge_title: "원격 에이전트".to_string(),
-                    bridge_status: "연결됨".to_string(),
-                    bridge_left: self.name.clone(),
-                    bridge_right: format!("v{}", env!("CARGO_PKG_VERSION")),
-                    ..Default::default()
-                };
-                c.last = Some((Instant::now(), s.clone()));
-                s
-            }
-        };
-        if let Some(model) = self.loading.lock().ok().and_then(|g| g.clone()) {
-            snap.llm.state = LlmState::Loading;
-            snap.llm.active_model = Some(model);
-        }
-        snap
-    }
-
-    fn forget_sample(&self) {
-        if let Ok(mut c) = self.collector.lock() {
-            c.last = None;
-        }
-    }
-
-    fn load(&self, body: LoadBody) -> Result<(), String> {
-        let llm = self.snapshot().llm;
-        // 목록에 있는 모델만 받는다.
-        let target = llm
-            .installed
-            .iter()
-            .find(|m| m.name == body.model && body.provider.map_or(true, |p| p == m.provider))
-            .ok_or("설치된 모델 목록에 없습니다")?;
-        {
-            let mut loading = self.loading.lock().map_err(|_| "내부 오류")?;
-            if loading.is_some() {
-                return Err("다른 모델을 올리는 중입니다".to_string());
-            }
-            *loading = Some(target.name.clone());
-        }
-        let result = self.control.load(&self.endpoints, target.provider, &target.name, &llm.loaded, "15m");
-        if let Ok(mut loading) = self.loading.lock() {
-            *loading = None;
-        }
-        self.forget_sample();
-        result
-    }
-}
-
-struct Request {
-    method: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: String,
-}
-
-impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-    }
-
-    fn parse_head(head: &str) -> Self {
-        let mut lines = head.lines();
-        let mut first = lines.next().unwrap_or("").split_whitespace();
-        Self {
-            method: first.next().unwrap_or("").to_string(),
-            path: first.next().unwrap_or("").to_string(),
-            headers: lines
-                .filter_map(|l| l.split_once(':'))
-                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-                .collect(),
-            body: String::new(),
-        }
-    }
-}
-
-/// 헤더와 본문이 다른 TCP 패킷으로 나뉘어 와도 Content-Length만큼 모두 읽는다.
-fn read_request(stream: &mut impl Read) -> Option<Request> {
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    let (mut req, body_at) = loop {
-        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break (Request::parse_head(&String::from_utf8_lossy(&data[..end])), end + 4);
-        }
-        read_more(stream, &mut data, &mut buf)?;
-    };
-    let body_len = match req.header("content-length") {
-        Some(v) => v.parse::<usize>().ok().filter(|n| *n <= MAX_REQUEST_BYTES)?,
-        None => 0,
-    };
-    while data.len() < body_at + body_len {
-        read_more(stream, &mut data, &mut buf)?;
-    }
-    req.body = String::from_utf8_lossy(&data[body_at..body_at + body_len]).into_owned();
-    Some(req)
-}
-
-fn read_more(stream: &mut impl Read, data: &mut Vec<u8>, buf: &mut [u8]) -> Option<()> {
-    if data.len() > MAX_REQUEST_BYTES {
-        return None;
-    }
-    match stream.read(buf) {
-        Ok(0) | Err(_) => None,
-        Ok(n) => {
-            data.extend_from_slice(&buf[..n]);
-            Some(())
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 한 번에 한 조각씩만 돌려주는 가짜 소켓.
-    struct Chunks(Vec<&'static [u8]>);
-
-    impl Read for Chunks {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.0.is_empty() {
-                return Ok(0);
-            }
-            let c = self.0.remove(0);
-            buf[..c.len()].copy_from_slice(c);
-            Ok(c.len())
-        }
-    }
-
-    fn get(headers: &str) -> Request {
-        Request::parse_head(&format!("GET /metrics HTTP/1.1\r\n{headers}"))
-    }
-
-    #[test]
-    fn reads_body_split_from_headers() {
-        let mut s = Chunks(vec![
-            b"POST /llm/load HTTP/1.1\r\nContent-",
-            b"Length: 13\r\n\r\n",
-            b"{\"model\":",
-            b"\"a\"}",
-        ]);
-        let r = read_request(&mut s).unwrap();
-        assert_eq!((r.method.as_str(), r.path.as_str(), r.body.as_str()), ("POST", "/llm/load", "{\"model\":\"a\"}"));
-    }
-
-    #[test]
-    fn rejects_truncated_or_oversized_body() {
-        assert!(read_request(&mut Chunks(vec![b"POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\n", b"{}"])).is_none());
-        assert!(read_request(&mut Chunks(vec![b"POST / HTTP/1.1\r\nContent-Length: 999999999\r\n\r\n"])).is_none());
-    }
-
-    #[test]
-    fn checks_token_and_origin() {
-        let code = |r: Result<(), (u16, &str)>| r.err().map(|e| e.0);
-        assert_eq!(code(authorize(&get(""), "")), None);
-        assert_eq!(code(authorize(&get(""), "secret")), Some(401));
-        assert_eq!(code(authorize(&get("Authorization: Bearer secre"), "secret")), Some(401));
-        assert_eq!(code(authorize(&get("authorization: Bearer secret"), "secret")), None);
-        assert_eq!(code(authorize(&get("Origin: https://evil.example"), "")), Some(403));
-    }
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)?.write_all(text.as_bytes())
 }

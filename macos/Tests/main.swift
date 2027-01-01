@@ -33,6 +33,46 @@ func check(_ ok: Bool, _ what: String) {
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("\(name).png"))
 }
 
+func testDeviceCodes() {
+    for (name, token) in [("거실 PC", "a1b2"), ("A/B@C %", "se/cr@et:1%"), ("열린 장비", "")] {
+        let d = Device(name: name, addr: "100.64.1.2:19434", token: token)
+        if case let .success(parsed) = Device.parse(d.code) {
+            check(parsed == d, "연결 코드 왕복(\(name))")
+        } else {
+            check(false, "연결 코드 왕복(\(name))")
+        }
+    }
+    if case let .success(d) = Device.parse(" nodypulse://tok@desk.local:19434/%EA%B1%B0%EC%8B%A4\n") {
+        check(d.name == "거실" && d.url("/metrics") == "http://desk.local:19434/metrics", "연결 코드 해석")
+    } else {
+        check(false, "연결 코드 해석")
+    }
+    for bad in [
+        "", "http://10.0.0.2:19434", "nodypulse://t@10.0.0.2", "nodypulse://t@10.0.0.2:0/x", "nodypulse://t@:19434/x",
+        "nodypulse://t@evil.example?x=:80/a", "nodypulse://a%0d%0ab@10.0.0.2:1/x", "nodypulse://t@10.0.0.2:1/%zz",
+    ] {
+        if case .success = Device.parse(bad) { check(false, "잘못된 코드 거절(\(bad))") }
+    }
+    check(true, "잘못된 연결 코드 거절")
+    let list = Device.parseList(["nodypulse://a@h:1/one", "oops", "nodypulse://b@h:1/two", "nodypulse://a@h:2/three"])
+    check(list.map(\.name) == ["one", "three"], "중복·오류 줄 건너뛰기")
+    let t1 = ShareNet.randomToken(), t2 = ShareNet.randomToken()
+    check(t1?.count == 48 && t1 != t2, "난수 토큰 생성")
+    check(ShareNet.isTailscale("100.101.2.3") && !ShareNet.isTailscale("100.128.0.1"), "Tailscale 대역 판별")
+}
+
+func httpStatus(_ url: String, token: String) async -> Int {
+    guard let u = URL(string: url) else { return 0 }
+    var req = URLRequest(url: u)
+    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    do {
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        return (resp as? HTTPURLResponse)?.statusCode ?? 0
+    } catch {
+        return 0
+    }
+}
+
 /// 깨진 파일은 거절하고, 온전한 파일이면 앱 번들을 바꾼다.
 @MainActor func testUpdater() async {
     let sums = String(repeating: "a", count: 64) + "  NodyPulse-macOS.zip\n"
@@ -61,15 +101,23 @@ func check(_ ok: Bool, _ what: String) {
 }
 
 @MainActor func run() async {
+    testDeviceCodes()
     check(Version.isNewer("v0.10.0", than: "0.9.1") && !Version.isNewer("v0.2.0", than: "0.2.0") && !Version.isNewer("latest", than: "0.2.0"), "버전 비교")
     let gb: UInt64 = 1_073_741_824
     check(memoryShortage(modelBytes: 8 * gb, totalMb: 12288, usedMb: 9000, reclaimMb: 0) != nil, "메모리 부족 판단")
     check(memoryShortage(modelBytes: 8 * gb, totalMb: 12288, usedMb: 9000, reclaimMb: 8000) == nil, "내릴 모델을 뺀 계산")
 
+    let agentBin = CommandLine.arguments.count > 3 ? CommandLine.arguments[3] : ""
+    let gpuWrongCode = "nodypulse://wrong@127.0.0.1:29434/GPU%20Server"
+    let gpuRightCode = "nodypulse://smoke-test-token-0123456789@127.0.0.1:29434/GPU%20Server"
+    let macOfficeCode = "nodypulse://smoke-test-token-0123456789@127.0.0.1:39436/Office%20Mac"
+    let offlineCode = "nodypulse://smoke-test-token-0123456789@127.0.0.1:29439/Studio%20PC"
+
     UserDefaults.standard.setVolatileDomain(Config.defaults.merging([
         Key.ollamaURL: "http://127.0.0.1:21434/", Key.lmStudioURL: "http://127.0.0.1:21234",
         Key.llamaCppURL: "http://127.0.0.1:28080", Key.vllmURL: "http://127.0.0.1:1",
-        Key.remoteURL: "http://127.0.0.1:29434", Key.remoteToken: "wrong", Key.checkUpdates: false,
+        Key.devices: [gpuWrongCode], Key.checkUpdates: false, Key.agentBinary: agentBin,
+        Key.share: false, Key.sharePort: 39436,
     ]) { $1 }, forName: UserDefaults.argumentDomain)
 
     let store = Store()
@@ -86,10 +134,10 @@ func check(_ ok: Bool, _ what: String) {
     await until("CPU·RAM 측정") { store.local.history.count >= 3 && store.local.hw.ramUsedMb > 0 }
     await shot(store, "0-loaded")
     await shot(store, "0-loaded-dark", dark: true)
-    store.menuOpen = true
+    store.sheet = .models
     await shot(store, "1-menu")
     await shot(store, "1-menu-dark", dark: true)
-    store.menuOpen = false
+    store.sheet = .none
 
     store.pick(model("slow:8b"))
     check(store.node.llm.state == .loading, "로드 중 표시")
@@ -107,30 +155,50 @@ func check(_ ok: Bool, _ what: String) {
     await until("실패 이유 표시") { store.node.visibleNotice?.contains("more system memory") == true }
     await shot(store, "2-error")
 
-    await until("토큰이 틀리면 원격 꺼짐") { store.remote?.online == false }
-    store.active = .remote
-    await until("토큰 오류 문구") { store.node.visibleNotice?.contains("토큰") == true }
+    // --- 이 Mac 공유 (내장 nody-pulse-agent) ---
     var domain = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-    domain[Key.remoteToken] = "smoke-test-token-0123456789"
+    if !agentBin.isEmpty && FileManager.default.isExecutableFile(atPath: agentBin) {
+        domain[Key.share] = true
+        domain[Key.shareToken] = "smoke-test-token-0123456789"
+        UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+        store.reloadSettings(force: true)
+        await until("이 Mac 공유 시작") { store.isSharing }
+        let okCode = await httpStatus("http://127.0.0.1:39436/metrics", token: "smoke-test-token-0123456789")
+        let badCode = await httpStatus("http://127.0.0.1:39436/metrics", token: "wrong")
+        check(okCode == 200 && badCode == 401, "공유 서버 응답과 토큰 인증")
+    }
+
+    // --- 여러 장비(4대) 연결·전환·오류 ---
+    await until("토큰이 틀리면 원격 꺼짐") { store.remotes.first?.node.online == false && store.remotes.first?.node.error?.contains("토큰") == true }
+    store.active = .remote("127.0.0.1:29434")
+    domain[Key.devices] = [gpuRightCode, macOfficeCode, offlineCode]
     UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
-    await until("토큰을 고치면 바로 연결") { store.remote?.online == true && store.node.hw.gpus.count == 2 }
+    store.reloadSettings(force: true)
+    await until("토큰을 고치면 바로 연결") {
+        store.remotes.first(where: { $0.device.addr == "127.0.0.1:29434" })?.node.online == true && store.node.hw.gpus.count == 2
+    }
     await until("원격 그래프") { store.node.history.count >= 2 }
-    store.node.notice.map { _ in store.remote?.noticeUntil = .distantPast }
     await shot(store, "3-remote")
     await shot(store, "3-remote-dark", dark: true)
+
+    store.sheet = .devices
+    await shot(store, "4-device-sheet")
+    await shot(store, "4-device-sheet-dark", dark: true)
+    store.sheet = .none
 
     allow = false
     let count = asked
     store.pick(model("qwen3:32b"))
     check(asked == count + 1 && store.node.busy == nil, "VRAM 부족 경고에서 취소")
 
+    store.stopShare()
     store.active = .local
     store.compact = true
     store.local.noticeUntil = .distantPast
-    await shot(store, "4-mini")
+    await shot(store, "5-mini")
     store.compact = false
     store.update = .ready("v9.9.9")
-    await shot(store, "5-update")
+    await shot(store, "6-update")
     await testUpdater()
     print("PASS")
     exit(0)

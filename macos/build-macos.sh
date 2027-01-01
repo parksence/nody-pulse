@@ -18,6 +18,19 @@ rm -rf "$(dirname "$ICONS")"
 swiftc -O -whole-module-optimization -target arm64-apple-macos13.0 \
   "$ROOT"/macos/Sources/*.swift -o "$APP/Contents/MacOS/NodyPulse"
 
+# 이 Mac 공유 기능에 쓰는 에이전트도 앱 안에 함께 넣는다.
+if [ "${SKIP_AGENT:-0}" != "1" ]; then
+  TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+  AGENT="${AGENT_BIN:-$TARGET_DIR/release/nody-pulse-agent}"
+  if [ ! -x "$AGENT" ] && command -v cargo >/dev/null 2>&1; then
+    (cd "$ROOT" && cargo build --release -p nody-pulse-agent)
+  fi
+  if [ -x "$AGENT" ]; then
+    cp "$AGENT" "$APP/Contents/MacOS/nody-pulse-agent"
+    chmod +x "$APP/Contents/MacOS/nody-pulse-agent"
+  fi
+fi
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -40,5 +53,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # 배포용 인증서 없이 이 컴퓨터에서 실행할 수 있게만 서명한다.
+if [ -x "$APP/Contents/MacOS/nody-pulse-agent" ]; then
+  codesign --force --sign - "$APP/Contents/MacOS/nody-pulse-agent"
+fi
 codesign --force --sign - "$APP"
 echo "Built $APP ($VERSION)"

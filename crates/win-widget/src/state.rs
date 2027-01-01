@@ -2,10 +2,16 @@
 
 use crate::updater::Staged;
 use crate::app::{WM_APP_BALLOON, WM_APP_CONFIG, WM_APP_REFRESH};
+use nody_pulse_agent::share;
+use nody_pulse_agent::{Options, Server};
 use nody_pulse_core::config::AppConfig;
-use nody_pulse_core::llm::LlmControl;
+use nody_pulse_core::device::Device;
+use nody_pulse_core::llm::{Endpoints, LlmControl};
 use nody_pulse_core::model::{LlmSnapshot, LlmState, NodeSnapshot};
 use nody_pulse_core::monitor::History;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -17,7 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveNode {
     Local,
-    Remote,
+    /// 연결 주소로 만든 식별자. 목록 순서가 바뀌어도 같은 장비를 가리킨다.
+    Remote(u64),
 }
 
 /// 작업 스레드를 기다림에서 깨우는 신호.
@@ -32,12 +39,14 @@ pub struct Node {
     pub history: History,
     /// 지금 올리거나 내리는 모델. 끝날 때까지 조회 결과보다 우선해 보여 준다.
     pub busy: Option<String>,
+    /// 연결하지 못한 이유
+    pub error: Option<String>,
     notice: Option<(String, Instant)>,
 }
 
 impl Node {
     fn new(snap: NodeSnapshot) -> Self {
-        Self { snap, history: History::default(), busy: None, notice: None }
+        Self { snap, history: History::default(), busy: None, error: None, notice: None }
     }
 
     pub fn set_llm(&mut self, llm: LlmSnapshot) {
@@ -68,7 +77,7 @@ pub enum Update {
 
 pub struct Snapshots {
     pub local: Node,
-    pub remote: Option<Node>,
+    pub remotes: Vec<(Device, Node)>,
     pub update: Update,
 }
 
@@ -76,14 +85,14 @@ impl Snapshots {
     pub fn node(&self, which: ActiveNode) -> &Node {
         match which {
             ActiveNode::Local => &self.local,
-            ActiveNode::Remote => self.remote.as_ref().unwrap_or(&self.local),
+            ActiveNode::Remote(id) => self.remotes.iter().find(|(d, _)| device_id(d) == id).map_or(&self.local, |(_, n)| n),
         }
     }
 
     pub fn node_mut(&mut self, which: ActiveNode) -> Option<&mut Node> {
         match which {
             ActiveNode::Local => Some(&mut self.local),
-            ActiveNode::Remote => self.remote.as_mut(),
+            ActiveNode::Remote(id) => self.remotes.iter_mut().find(|(d, _)| device_id(d) == id).map(|(_, n)| n),
         }
     }
 }
@@ -94,6 +103,7 @@ pub struct AppShared {
     snapshots: RwLock<Snapshots>,
     balloons: Mutex<Vec<(String, String)>>,
     staged: Mutex<Option<Staged>>,
+    server: Mutex<Option<(Options, Server)>>,
     /// 끝난 뒤 새 버전으로 다시 실행할지
     pub relaunch: AtomicBool,
     pub control: LlmControl,
@@ -103,6 +113,7 @@ pub struct AppShared {
     pub started: Instant,
     wake_hw: Sender<Wake>,
     wake_llm: Sender<Wake>,
+    wake_remote: Sender<Wake>,
     ask_update: Sender<()>,
 }
 
@@ -112,18 +123,20 @@ impl AppShared {
         config_path: PathBuf,
         wake_hw: Sender<Wake>,
         wake_llm: Sender<Wake>,
+        wake_remote: Sender<Wake>,
         ask_update: Sender<()>,
     ) -> Arc<Self> {
         Arc::new(Self {
             snapshots: RwLock::new(Snapshots {
                 local: Node::new(NodeSnapshot::local_default()),
-                remote: remote_node(&config),
+                remotes: remote_nodes(&config, Vec::new()),
                 update: Update::None,
             }),
             config: RwLock::new(Arc::new(config)),
             config_path,
             balloons: Mutex::default(),
             staged: Mutex::default(),
+            server: Mutex::default(),
             relaunch: AtomicBool::new(false),
             control: LlmControl::new(),
             visible: AtomicBool::new(true),
@@ -132,6 +145,7 @@ impl AppShared {
             started: Instant::now(),
             wake_hw,
             wake_llm,
+            wake_remote,
             ask_update,
         })
     }
@@ -161,18 +175,56 @@ impl AppShared {
         if *prev == next {
             return;
         }
-        if (&prev.remote_agent_url, &prev.remote_node_name) != (&next.remote_agent_url, &next.remote_node_name) {
+        if prev.devices != next.devices {
             let mut s = self.write();
-            s.remote = remote_node(&next);
-            if s.remote.is_none() {
-                let d = NodeSnapshot::local_default();
-                s.local.snap.bridge_status = d.bridge_status;
-                s.local.snap.bridge_left = d.bridge_left;
-            }
+            let old = std::mem::take(&mut s.remotes);
+            s.remotes = remote_nodes(&next, old);
         }
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        self.sync_server();
         self.post(WM_APP_CONFIG);
         self.wake(Wake::Now);
+    }
+
+    /// 설정에 맞춰 공유 서버를 켜거나 끄고, 값이 바뀌었으면 다시 띄운다.
+    pub fn sync_server(&self) {
+        let mut cfg = (*self.config()).clone();
+        if cfg.share && cfg.share_token.len() < nody_pulse_agent::MIN_TOKEN {
+            match share::random_token() {
+                Ok(t) => cfg.share_token = t,
+                Err(e) => return self.balloon("다른 장비에서 보기", e),
+            }
+            let _ = cfg.save(&self.config_path);
+            *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg.clone());
+        }
+        let want = cfg.share.then(|| Options {
+            name: share::computer_name(),
+            token: cfg.share_token.clone(),
+            bind: SocketAddr::from(([0, 0, 0, 0], cfg.share_port)),
+            endpoints: Endpoints::from(&cfg),
+        });
+        let mut server = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        if server.as_ref().map(|(o, _)| o) == want.as_ref() {
+            return;
+        }
+        *server = None; // 같은 포트를 다시 열 수 있게 먼저 닫는다.
+        if let Some(opts) = want {
+            match Server::start(opts.clone()) {
+                Ok(s) => *server = Some((opts, s)),
+                Err(e) => self.balloon("다른 장비에서 보기를 켜지 못했습니다", e),
+            }
+        }
+    }
+
+    pub fn is_sharing_active(&self) -> bool {
+        self.server.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// 다른 장비에 등록할 코드. 공유가 켜져 있을 때만 있다.
+    pub fn connection_code(&self) -> Option<(String, share::Reach)> {
+        let server = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        let (opts, s) = server.as_ref()?;
+        share::connection_code(&opts.name, &opts.token, s.port())
     }
 
     pub fn stage(&self, next: Option<Staged>) {
@@ -195,6 +247,7 @@ impl AppShared {
     pub fn wake(&self, signal: Wake) {
         let _ = self.wake_hw.send(signal);
         let _ = self.wake_llm.send(signal);
+        let _ = self.wake_remote.send(signal);
     }
 
     pub fn repaint(&self) {
@@ -230,6 +283,24 @@ impl AppShared {
     }
 }
 
-fn remote_node(cfg: &AppConfig) -> Option<Node> {
-    cfg.has_remote().then(|| Node::new(NodeSnapshot::remote_default(&cfg.remote_node_name)))
+pub fn device_id(d: &Device) -> u64 {
+    let mut h = DefaultHasher::new();
+    d.addr.hash(&mut h);
+    h.finish()
+}
+
+/// 이미 보고 있던 장비는 그래프 기록을 이어 쓴다.
+fn remote_nodes(cfg: &AppConfig, mut old: Vec<(Device, Node)>) -> Vec<(Device, Node)> {
+    let keep = |d: Device| match old.iter().position(|(o, _)| o.addr == d.addr) {
+        Some(i) => {
+            let mut node = old.swap_remove(i).1;
+            node.snap.name = d.name.clone();
+            (d, node)
+        }
+        None => {
+            let node = Node::new(NodeSnapshot::remote_default(&d.name));
+            (d, node)
+        }
+    };
+    cfg.device_list().into_iter().map(keep).collect()
 }
