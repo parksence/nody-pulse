@@ -24,6 +24,9 @@ CMD_TOGGLE_VIS, CMD_QUIT = 2001, 2099
 exe, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
 threading.Thread(target=mock_ollama.serve(11434).serve_forever, daemon=True).start()
+# 반투명 위젯 뒤로 다른 창이 비치지 않게 바탕화면만 남긴다.
+subprocess.run(["powershell", "-NoProfile", "-Command", "(New-Object -ComObject Shell.Application).MinimizeAll()"])
+time.sleep(1)
 proc = subprocess.Popen([str(exe)])
 
 

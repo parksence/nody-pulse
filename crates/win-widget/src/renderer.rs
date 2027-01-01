@@ -466,7 +466,11 @@ impl PulseRenderer {
                 None,
             );
             let self_mb = snaps.local.self_ram_kb as f64 / 1024.0;
-            let foot_left = format!("Self: {:.1} MB RAM · Win+Shift+L", self_mb);
+            let foot_left = if flags.compact {
+                format!("Self: {self_mb:.1} MB")
+            } else {
+                format!("Self: {self_mb:.1} MB RAM · Win+Shift+L")
+            };
             draw_text(&rt, &self.fmt_mono, &foot_left, rect(12.0, foot_y, w - 105.0, h), &b_sky, DWRITE_TEXT_ALIGNMENT_LEADING);
             draw_text(&rt, &self.fmt_mono, &node.hw.gpu_backend, rect(w - 110.0, foot_y, w - 12.0, h), &b_dim, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
