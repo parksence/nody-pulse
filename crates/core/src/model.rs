@@ -26,10 +26,10 @@ impl Provider {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Ollama => "OLLAMA",
-            Self::LmStudio => "LM STUDIO",
-            Self::LlamaCpp => "LLAMA.CPP",
-            Self::Vllm => "VLLM",
+            Self::Ollama => "Ollama",
+            Self::LmStudio => "LM Studio",
+            Self::LlamaCpp => "llama.cpp",
+            Self::Vllm => "vLLM",
         }
     }
 }
@@ -79,7 +79,7 @@ impl Default for LlmSnapshot {
     fn default() -> Self {
         Self {
             provider: String::new(),
-            endpoint_label: "LOCAL LLM".to_string(),
+            endpoint_label: String::new(),
             state: LlmState::Offline,
             active_model: None,
             vram_used_mb: 0,
@@ -92,12 +92,17 @@ impl Default for LlmSnapshot {
 }
 
 impl LlmSnapshot {
+    /// 응답한 서버 이름들. v0.2 에이전트가 붙이던 앞머리는 뺀다.
+    pub fn servers(&self) -> &str {
+        self.endpoint_label.strip_prefix("LOCAL LLM").map_or(&*self.endpoint_label, |s| s.trim_start_matches(" · "))
+    }
+
     pub fn is_loaded(&self, m: &InstalledModel) -> bool {
         self.loaded.iter().any(|l| l.provider == m.provider && l.name == m.name)
     }
 
     pub fn ollama_online(&self) -> bool {
-        self.endpoint_label.contains(Provider::Ollama.label())
+        self.endpoint_label.to_lowercase().contains("ollama")
     }
 
     /// llama.cpp와 vLLM은 서버를 끄기 전에는 모델을 내릴 수 없다.

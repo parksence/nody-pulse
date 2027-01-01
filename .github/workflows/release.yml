@@ -113,6 +113,8 @@ jobs:
           path: artifacts
           pattern: nody-pulse-*
           merge-multiple: true
+      - name: Check that the tag matches the built version
+        run: grep -aq "${GITHUB_REF_NAME#v}" artifacts/nody-pulse.exe
       - name: Write checksums
         working-directory: artifacts
         run: sha256sum * | tee SHA256SUMS.txt

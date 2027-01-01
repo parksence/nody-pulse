@@ -11,6 +11,8 @@ mod settings;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]
+mod updater;
+#[cfg(windows)]
 mod worker;
 
 #[cfg(windows)]

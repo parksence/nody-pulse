@@ -2,11 +2,11 @@
 
 #[cfg(windows)]
 fn main() {
-    use nody_pulse_core::{icon, model::LlmState};
+    use nody_pulse_core::icon;
 
     println!("cargo:rerun-if-changed=build.rs");
     let ico = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("app.ico");
-    std::fs::write(&ico, icon::ico_file(&[16, 24, 32, 48, 256], icon::status_rgb(LlmState::Loaded))).unwrap();
+    std::fs::write(&ico, icon::ico_file(&[16, 24, 32, 48, 256], icon::BRAND)).unwrap();
     winresource::WindowsResource::new()
         .set_icon(ico.to_str().unwrap())
         .set("ProductName", "Nody Pulse")

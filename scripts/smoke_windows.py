@@ -31,9 +31,10 @@ user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 
 WM_SETTEXT, WM_COMMAND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_EXITSIZEMOVE = 0x0C, 0x111, 0x201, 0x20A, 0x232
-TOGGLE_VIS, AUTOSTART, SETTINGS, QUIT = 2001, 2008, 2009, 2099
+TOGGLE_VIS, AUTOSTART, SETTINGS, CHECK_UPDATE, QUIT = 2001, 2008, 2009, 2011, 2099
 IDYES, IDNO = 6, 7
-W, H, TABS = 356, 374, 34
+W, H, TABS, BANNER = 360, 354, 44, 52
+MINI = (288, 184)
 
 bin_dir, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
@@ -45,6 +46,9 @@ subprocess.run(["powershell", "-NoProfile", "-Command", "(New-Object -ComObject 
 ollama = mocks.Ollama(11434)
 agent_ollama = mocks.Ollama(21434, active=[])
 fake_agent = mocks.Agent(29434)
+old_exe = pathlib.Path(exe).read_bytes()
+new_exe = old_exe + b"new build"  # 뒤에 덧붙인 바이트는 실행에 영향을 주지 않는다.
+releases = mocks.Releases(39500, {"nody-pulse.exe": new_exe})
 proc = hwnd = None
 
 
@@ -63,7 +67,7 @@ def wait(what, cond, timeout=12):
 
 def start():
     global proc, hwnd
-    proc = subprocess.Popen([exe])
+    proc = subprocess.Popen([exe], env=dict(os.environ, NODY_PULSE_UPDATE_BASE="http://127.0.0.1:39500"))
     wait("창 생성", lambda: user32.FindWindowW("NodyPulseNativeWidget", None))
     hwnd = user32.FindWindowW("NodyPulseNativeWidget", None)
     wait("창 표시", lambda: user32.IsWindowVisible(hwnd))
@@ -100,12 +104,18 @@ def shot(name, h=None):
     ImageGrab.grab(rect(h)).save(out / f"{name}.png")
 
 
-def open_menu(top=46):
-    click(W - 62, top + 42)
+def open_menu(top=48):
+    click(100, top + 116)
 
 
-def row(i, top=46):
-    return 100, top + 57 + 30 + 14 + 32 * i
+def row(i, rows=5):
+    """시트는 창 아래쪽에 붙으므로 위치도 아래에서부터 잰다."""
+    return 100, size()[1] - 10 - 40 * rows + 40 * i + 19
+
+
+def header_button(i):
+    """오른쪽부터 숨기기, 항상 위, 간단히 보기, 설정."""
+    click(size()[0] - 25 - 32 * i, 24)
 
 
 def edit_config(**values):
@@ -171,10 +181,10 @@ wait("배율 복귀", lambda: size() == (W, H))
 wait("오래 걸리는 모델 로드 완료", lambda: ollama.active == ["slow:8b"])
 
 # --- 미니 모드, 숨기기, 자동 실행 ---
-click(W - 92, 19)
-wait("미니 모드", lambda: size() == (286, 222))
+header_button(2)
+wait("미니 모드", lambda: size() == MINI)
 shot("6-mini")
-click(286 - 92, 19)
+header_button(2)
 wait("상세 모드 복귀", lambda: size() == (W, H))
 command(TOGGLE_VIS)
 wait("숨기기", lambda: not user32.IsWindowVisible(hwnd))
@@ -237,23 +247,23 @@ command(1, dlg)
 wait("원격 탭 표시", lambda: size() == (W, H + TABS))
 saved = tomllib.loads(config.read_text("utf-8"))
 assert saved["remote_agent_url"] == "http://127.0.0.1:39434" and saved["ui_scale"] == 0, saved
-click(265, 59)
+click(265, 66)
 time.sleep(3)
 shot("9-remote-agent")
-open_menu(46 + TABS)
-click(*row(1, 46 + TABS))
+open_menu(48 + TABS)
+click(*row(1))
 wait("원격 장비의 모델 로드", lambda: agent_ollama.calls == [["load", "deepseek-r1:8b"]])
 
 # --- GPU 두 개, 온도 알림, VRAM 부족 확인 (가짜 에이전트) ---
 edit_config(remote_agent_url='"http://127.0.0.1:29434"', remote_node_name='"GPU Server"')
 time.sleep(12)
 shot("10-multi-gpu")
-click(290, 249)
+click(300, 48 + TABS + 150 + 8 + 50)
 shot("11-second-gpu")
 WARN = "VRAM이 부족할 수 있습니다"
 for answer, expected in ((IDNO, []), (IDYES, [["/llm/load", "qwen3:32b"]])):
-    open_menu(46 + TABS)
-    click(*row(1, 46 + TABS))
+    open_menu(48 + TABS)
+    click(*row(1, rows=2))
     wait("VRAM 부족 경고", lambda: user32.FindWindowW("#32770", WARN))
     if answer == IDNO:
         shot("12-vram-warning", user32.FindWindowW("#32770", WARN))
@@ -278,5 +288,46 @@ time.sleep(20)
 print(f"20초간 CPU 시간: {cpu_ms() - before:.0f} ms", flush=True)
 shot("13-final")
 agent.kill()
-finish()
+
+# --- 화면 모드 ---
+edit_config(theme='"dark"')
+time.sleep(3)
+shot("14-dark")
+open_menu()
+shot("15-dark-menu")
+click(100, 60)  # 시트 바깥
+edit_config(theme='"light"')
+
+# --- 업데이트: 깨진 파일은 거절하고, 온전한 파일은 받아서 다시 시작하면 바뀐다 ---
+pending = home / "nody-pulse.exe.new"
+releases.tag, releases.corrupt = "v9.9.9", True
+command(CHECK_UPDATE)
+wait("업데이트 내려받기", lambda: releases.downloads)
+time.sleep(2)
+assert not pending.exists() and size() == (W, H), "체크섬이 다른 파일을 받아들였다"
+releases.corrupt = False
+command(CHECK_UPDATE)
+wait("업데이트 안내", lambda: size() == (W, H + BANNER))
+assert pending.read_bytes() == new_exe
+shot("16-update-ready")
+first = proc
+click(W - 50, 48 + 22)
+first.wait(10)
+assert first.returncode == 0, f"비정상 종료 코드 {first.returncode:#x}"
+proc = None
+wait("새 버전으로 다시 실행", lambda: user32.FindWindowW("NodyPulseNativeWidget", None))
+hwnd = user32.FindWindowW("NodyPulseNativeWidget", None)
+assert pathlib.Path(exe).read_bytes() == new_exe, "실행 파일이 바뀌지 않았다"
+wait("이전 파일 정리", lambda: not (home / "nody-pulse.exe.old").exists())
+time.sleep(2)
+shot("17-updated")
+
+# 그냥 종료해도 받아 둔 버전이 적용된다.
+releases.files["nody-pulse.exe"] = old_exe
+command(CHECK_UPDATE)
+wait("두 번째 업데이트 안내", lambda: size() == (W, H + BANNER))
+command(QUIT)
+wait("종료하면서 교체", lambda: pathlib.Path(exe).read_bytes() == old_exe)
+time.sleep(1)
+assert not user32.FindWindowW("NodyPulseNativeWidget", None), "종료했는데 다시 실행됐다"
 print("PASS")

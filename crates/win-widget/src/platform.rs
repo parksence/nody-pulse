@@ -2,17 +2,15 @@
 
 use nody_pulse_core::icon;
 use nody_pulse_core::model::LlmState;
-use nody_pulse_core::update;
 use std::mem::size_of;
-use std::sync::Arc;
-use std::time::Duration;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, HICON, LR_DEFAULTCOLOR, SW_SHOWNORMAL};
@@ -64,21 +62,29 @@ pub fn open(target: &str) {
     }
 }
 
-/// 릴리스 페이지가 최신 태그 주소로 넘겨 주는 것만 읽는다. 기기 정보는 보내지 않는다.
-pub fn latest_tag() -> Option<String> {
-    let tls = native_tls::TlsConnector::new().ok()?;
-    let agent = ureq::AgentBuilder::new()
-        .tls_connector(Arc::new(tls))
-        .redirects(0)
-        .timeout(Duration::from_secs(10))
-        .user_agent("nody-pulse")
-        .build();
-    let resp = agent.get(update::RELEASES_URL).call().ok()?;
-    update::tag_from_url(resp.header("location")?).map(str::to_string)
+/// 앱이 스스로 다시 실행했다는 표시. 이전 프로세스가 끝나기를 기다렸다가 뜬다.
+pub const UPDATED_ARG: &str = "--updated";
+pub const RESTARTED_ARG: &str = "--restarted";
+
+/// Windows의 앱 색상 설정이 어두운 모드인지.
+pub fn system_dark() -> bool {
+    let (mut light, mut bytes) = (1u32, 4u32);
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut light as *mut u32 as *mut _),
+            Some(&mut bytes),
+        )
+    };
+    rc == ERROR_SUCCESS && light == 0
 }
 
-pub fn status_icon(state: LlmState) -> HICON {
-    let ico = icon::ico_file(&[32], icon::status_rgb(state));
+fn make_icon(rgb: [u8; 3]) -> HICON {
+    let ico = icon::ico_file(&[32], rgb);
     // 파일 머리말(6)과 목록 한 칸(16)을 건너뛰면 아이콘 리소스와 같은 형식이다.
     unsafe { CreateIconFromResourceEx(&ico[22..], true, 0x0003_0000, 32, 32, LR_DEFAULTCOLOR).unwrap_or_default() }
 }
@@ -87,13 +93,14 @@ pub struct Tray {
     hwnd: HWND,
     callback: u32,
     icons: [(LlmState, HICON); 4],
+    app_icon: HICON,
     shown: Option<(LlmState, String)>,
 }
 
 impl Tray {
     pub fn new(hwnd: HWND, callback: u32) -> Self {
         let icons = [LlmState::Loaded, LlmState::Loading, LlmState::Idle, LlmState::Offline];
-        Self { hwnd, callback, icons: icons.map(|s| (s, status_icon(s))), shown: None }
+        Self { hwnd, callback, icons: icons.map(|s| (s, make_icon(icon::status_rgb(s)))), app_icon: make_icon(icon::BRAND), shown: None }
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
@@ -135,7 +142,8 @@ impl Tray {
     pub fn balloon(&self, title: &str, text: &str) {
         let mut d = self.data();
         d.uFlags = NIF_INFO;
-        d.dwInfoFlags = NIIF_WARNING;
+        d.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+        d.hBalloonIcon = self.app_icon;
         copy_wide(&mut d.szInfoTitle, title);
         copy_wide(&mut d.szInfo, text);
         unsafe {
@@ -164,14 +172,6 @@ mod tests {
 
     #[test]
     fn builds_tray_icon_from_pixels() {
-        assert!(!status_icon(LlmState::Loaded).is_invalid());
-    }
-
-    /// 네트워크가 필요해 CI에서만 따로 실행한다.
-    #[test]
-    #[ignore]
-    fn finds_latest_release() {
-        let tag = latest_tag().expect("태그를 읽지 못함");
-        assert!(update::is_newer(&tag, "0.0.1"), "{tag}");
+        assert!(!make_icon(icon::BRAND).is_invalid());
     }
 }

@@ -124,9 +124,7 @@ fn merge(online: Vec<(Provider, ServerStatus)>, vram_total_mb: u64) -> LlmSnapsh
         return LlmSnapshot { vram_total_mb, ..Default::default() };
     };
     let labels: Vec<&str> = online.iter().map(|(p, _)| p.label()).collect();
-    // 서버가 셋 이상이면 한 줄에 들어가도록 앞머리를 뺀다.
-    let prefix = if labels.len() > 2 { "" } else { "LOCAL LLM · " };
-    let labels = labels.join(" + ");
+    let labels = labels.join(" · ");
     let first = first.label().to_string();
 
     let (mut installed, mut loaded) = (Vec::new(), Vec::new());
@@ -137,7 +135,7 @@ fn merge(online: Vec<(Provider, ServerStatus)>, vram_total_mb: u64) -> LlmSnapsh
     let active = loaded.first();
     LlmSnapshot {
         provider: active.map(|l: &LoadedModel| l.provider.label().to_string()).unwrap_or(first),
-        endpoint_label: format!("{prefix}{labels}"),
+        endpoint_label: labels,
         state: if active.is_some() { LlmState::Loaded } else { LlmState::Idle },
         active_model: active.map(|l| l.name.clone()),
         vram_used_mb: loaded.iter().map(|l| l.vram_mb).sum(),
@@ -532,7 +530,7 @@ mod tests {
     fn merges_every_running_server() {
         let ep = Endpoints { ollama: fake_server(OLLAMA).0, lm_studio: fake_server(LM).0, ..endpoints() };
         let s = LlmMonitor::new().poll(&ep, 16384, true);
-        assert_eq!(s.endpoint_label, "LOCAL LLM · OLLAMA + LM STUDIO");
+        assert_eq!(s.endpoint_label, "Ollama · LM Studio");
         assert_eq!(s.active_title().as_deref(), Some("a +2"));
         assert_eq!(s.vram_used_mb, 1024 + 2048 + 1);
         assert_eq!(s.ttl_label, "~14:45");

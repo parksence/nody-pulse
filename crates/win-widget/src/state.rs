@@ -1,5 +1,6 @@
 //! UI 스레드와 작업 스레드가 함께 보는 상태.
 
+use crate::updater::Staged;
 use crate::app::{WM_APP_BALLOON, WM_APP_CONFIG, WM_APP_REFRESH};
 use nody_pulse_core::config::AppConfig;
 use nody_pulse_core::llm::LlmControl;
@@ -56,11 +57,19 @@ impl Node {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    None,
+    /// 받아서 검증까지 끝났다. 다시 시작하면 적용된다.
+    Ready(String),
+    /// 폴더에 쓸 수 없어 사용자가 직접 받아야 한다.
+    Manual(String),
+}
+
 pub struct Snapshots {
     pub local: Node,
     pub remote: Option<Node>,
-    /// 받을 수 있는 새 버전 태그
-    pub update: Option<String>,
+    pub update: Update,
 }
 
 impl Snapshots {
@@ -84,6 +93,9 @@ pub struct AppShared {
     config: RwLock<Arc<AppConfig>>,
     snapshots: RwLock<Snapshots>,
     balloons: Mutex<Vec<(String, String)>>,
+    staged: Mutex<Option<Staged>>,
+    /// 끝난 뒤 새 버전으로 다시 실행할지
+    pub relaunch: AtomicBool,
     pub control: LlmControl,
     pub visible: AtomicBool,
     pub session_locked: AtomicBool,
@@ -91,19 +103,28 @@ pub struct AppShared {
     pub started: Instant,
     wake_hw: Sender<Wake>,
     wake_llm: Sender<Wake>,
+    ask_update: Sender<()>,
 }
 
 impl AppShared {
-    pub fn new(config: AppConfig, config_path: PathBuf, wake_hw: Sender<Wake>, wake_llm: Sender<Wake>) -> Arc<Self> {
+    pub fn new(
+        config: AppConfig,
+        config_path: PathBuf,
+        wake_hw: Sender<Wake>,
+        wake_llm: Sender<Wake>,
+        ask_update: Sender<()>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshots: RwLock::new(Snapshots {
                 local: Node::new(NodeSnapshot::local_default()),
                 remote: remote_node(&config),
-                update: None,
+                update: Update::None,
             }),
             config: RwLock::new(Arc::new(config)),
             config_path,
             balloons: Mutex::default(),
+            staged: Mutex::default(),
+            relaunch: AtomicBool::new(false),
             control: LlmControl::new(),
             visible: AtomicBool::new(true),
             session_locked: AtomicBool::new(false),
@@ -111,6 +132,7 @@ impl AppShared {
             started: Instant::now(),
             wake_hw,
             wake_llm,
+            ask_update,
         })
     }
 
@@ -151,6 +173,23 @@ impl AppShared {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
         self.post(WM_APP_CONFIG);
         self.wake(Wake::Now);
+    }
+
+    pub fn stage(&self, next: Option<Staged>) {
+        *self.staged.lock().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    pub fn staged(&self) -> Option<Staged> {
+        self.staged.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_update(&self, next: Update) {
+        self.write().update = next;
+        self.post(WM_APP_CONFIG); // 안내 줄이 생기면 창 크기도 바뀐다.
+    }
+
+    pub fn check_update(&self) {
+        let _ = self.ask_update.send(());
     }
 
     pub fn wake(&self, signal: Wake) {

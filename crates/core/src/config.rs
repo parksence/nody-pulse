@@ -30,7 +30,10 @@ pub struct AppConfig {
     pub alerts: bool,
     pub gpu_temp_alert_c: u32,
     pub vram_alert_pct: u32,
+    /// 새 버전을 자동으로 받아 두고, 다시 시작할 때 적용한다
     pub check_updates: bool,
+    /// 화면 모드: "auto"(Windows 설정을 따름), "light", "dark"
+    pub theme: String,
 }
 
 impl Default for AppConfig {
@@ -56,6 +59,7 @@ impl Default for AppConfig {
             gpu_temp_alert_c: 85,
             vram_alert_pct: 95,
             check_updates: true,
+            theme: "auto".into(),
         }
     }
 }

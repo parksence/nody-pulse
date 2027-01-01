@@ -1,12 +1,10 @@
 //! 백그라운드 스레드. 측정, LLM 조회, 모델 교체를 따로 돌려서 로드가 길어져도 수치가 멈추지 않는다.
 
-use crate::platform;
 use crate::state::{ActiveNode, AppShared, Wake};
 use nody_pulse_core::config::{ConfigFile, Reload};
 use nody_pulse_core::llm::{Endpoints, LlmMonitor};
 use nody_pulse_core::model::{AdaptiveBackoff, InstalledModel, LlmState, NodeSnapshot};
 use nody_pulse_core::monitor::AlertTracker;
-use nody_pulse_core::update;
 use nody_pulse_telemetry::{self_ram_kb, Sampler};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -247,21 +245,4 @@ pub fn toggle_ollama(shared: &Arc<AppShared>) {
         std::thread::sleep(Duration::from_millis(1200));
         shared.wake(Wake::Now);
     });
-}
-
-/// 하루에 한 번 새 버전을 확인한다. 내려받지는 않는다.
-pub fn update_loop(shared: Arc<AppShared>) {
-    std::thread::sleep(Duration::from_secs(20));
-    loop {
-        if shared.config().check_updates {
-            if let Some(tag) = platform::latest_tag() {
-                let known = shared.read().update.as_deref() == Some(tag.as_str());
-                if update::is_newer(&tag, env!("CARGO_PKG_VERSION")) && !known {
-                    shared.balloon("새 버전", format!("{tag} 버전이 나왔습니다. 트레이 메뉴에서 받을 수 있습니다."));
-                    shared.write().update = Some(tag);
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_secs(24 * 60 * 60));
-    }
 }
