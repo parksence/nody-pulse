@@ -1,8 +1,9 @@
 //! Direct2D로 위젯을 그린다. 좌표는 배율 1 기준이고 실제 픽셀 변환은 렌더 타깃의 DPI에 맡긴다.
 
 use crate::state::{device_id, ActiveNode, Node, Snapshots, Update};
+use nody_pulse_core::i18n::{Lang, Text};
 use nody_pulse_core::model::{InstalledModel, LlmState, NodeSnapshot};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
@@ -73,6 +74,7 @@ pub struct UiFlags {
     pub pinned: bool,
     pub locked: bool,
     pub dark: bool,
+    pub lang: Lang,
     pub sheet: Sheet,
     /// 목록에서 맨 위에 보이는 항목
     pub sheet_offset: usize,
@@ -89,6 +91,7 @@ impl Default for UiFlags {
             pinned: true,
             locked: false,
             dark: false,
+            lang: Lang::En,
             sheet: Sheet::None,
             sheet_offset: 0,
             gpu_index: 0,
@@ -210,32 +213,38 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn new() -> windows::core::Result<Self> {
+    fn new(lang: Lang) -> windows::core::Result<Self> {
         let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        // 한글은 DirectWrite가 맑은 고딕으로 이어 그린다.
+        // DirectWrite가 로케일에 맞는 한글·일본어·중국어 글꼴로 자동 이어 그린다.
         let ui = w!("Segoe UI");
+        let locale = HSTRING::from(lang.locale_tag());
         let (normal, semi) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD);
         Ok(Self {
-            title: make_format(&dw, ui, 14.0, semi)?,
-            model: make_format(&dw, ui, 18.0, semi)?,
-            value: make_format(&dw, ui, 21.0, semi)?,
-            body: make_format(&dw, ui, 12.5, normal)?,
-            strong: make_format(&dw, ui, 12.5, semi)?,
-            small: make_format(&dw, ui, 11.5, normal)?,
+            title: make_format(&dw, ui, &locale, 14.0, semi)?,
+            model: make_format(&dw, ui, &locale, 18.0, semi)?,
+            value: make_format(&dw, ui, &locale, 21.0, semi)?,
+            body: make_format(&dw, ui, &locale, 12.5, normal)?,
+            strong: make_format(&dw, ui, &locale, 12.5, semi)?,
+            small: make_format(&dw, ui, &locale, 11.5, normal)?,
             notice: {
-                let fmt = make_format(&dw, ui, 11.5, normal)?;
+                let fmt = make_format(&dw, ui, &locale, 11.5, normal)?;
                 unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
                 fmt
             },
-            icon: make_format(&dw, w!("Segoe MDL2 Assets"), 12.0, normal)?,
+            icon: make_format(&dw, w!("Segoe MDL2 Assets"), &locale, 12.0, normal)?,
         })
     }
 }
 
-fn make_format(dw: &IDWriteFactory, font: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT) -> windows::core::Result<IDWriteTextFormat> {
+fn make_format(
+    dw: &IDWriteFactory,
+    font: PCWSTR,
+    locale: &HSTRING,
+    size: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> windows::core::Result<IDWriteTextFormat> {
     unsafe {
-        let fmt =
-            dw.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("ko-KR"))?;
+        let fmt = dw.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, locale)?;
         fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         // 칸보다 긴 글자는 잘라 내지 않고 말줄임표로 끝낸다.
@@ -249,13 +258,14 @@ pub struct PulseRenderer {
     d2d: ID2D1Factory,
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
     fonts: Fonts,
+    fonts_lang: Lang,
     hits: Vec<(D2D_RECT_F, HitAction)>,
 }
 
 impl PulseRenderer {
-    pub fn new() -> windows::core::Result<Self> {
+    pub fn new(lang: Lang) -> windows::core::Result<Self> {
         let d2d = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-        Ok(Self { d2d, target: None, fonts: Fonts::new()?, hits: Vec::with_capacity(24) })
+        Ok(Self { d2d, target: None, fonts: Fonts::new(lang)?, fonts_lang: lang, hits: Vec::with_capacity(24) })
     }
 
     fn ensure_target(
@@ -302,6 +312,10 @@ impl PulseRenderer {
         snaps: &Snapshots,
         flags: &mut UiFlags,
     ) -> windows::core::Result<()> {
+        if self.fonts_lang != flags.lang {
+            self.fonts = Fonts::new(flags.lang)?;
+            self.fonts_lang = flags.lang;
+        }
         let (rt, brush) = self.ensure_target(hwnd, size, scale).inspect_err(|_| self.target = None)?;
         let node = snaps.node(flags.active_node);
         flags.gpu_index %= node.snap.hw.gpus.len().max(1);
@@ -313,6 +327,7 @@ impl PulseRenderer {
             brush: &brush,
             fonts: &self.fonts,
             p: if flags.dark { &DARK } else { &LIGHT },
+            t: flags.lang.text(),
             flags,
             w: size.0 as f32 / scale,
             h: size.1 as f32 / scale,
@@ -348,38 +363,39 @@ fn gb(mb: u64) -> f64 {
     mb as f64 / 1024.0
 }
 
-fn status(state: LlmState, p: &Palette) -> (&'static str, u32) {
+fn status(state: LlmState, p: &Palette, t: &Text) -> (&'static str, u32) {
     match state {
-        LlmState::Loaded => ("사용 중", p.good),
-        LlmState::Loading => ("불러오는 중", p.accent),
-        LlmState::Idle => ("대기 중", p.wait),
-        LlmState::Offline => ("꺼짐", p.dim),
+        LlmState::Loaded => (t.status_loaded, p.good),
+        LlmState::Loading => (t.status_loading, p.accent),
+        LlmState::Idle => (t.status_idle, p.wait),
+        LlmState::Offline => (t.status_offline, p.dim),
     }
 }
 
-fn model_title(node: &NodeSnapshot) -> String {
+fn model_title(node: &NodeSnapshot, t: &Text) -> String {
     match node.llm.state {
         LlmState::Loaded => node.llm.active_title().unwrap_or_default(),
         LlmState::Loading => node.llm.active_model.clone().unwrap_or_default(),
-        LlmState::Idle => "올려 둔 모델 없음".to_string(),
-        LlmState::Offline if !node.online => "장비에 연결되지 않음".to_string(),
-        LlmState::Offline => "실행 중인 LLM 없음".to_string(),
+        LlmState::Idle => t.no_loaded_model.to_string(),
+        LlmState::Offline if !node.online => t.device_offline.to_string(),
+        LlmState::Offline => t.no_llm_running.to_string(),
     }
 }
 
 /// 메모리와 유지 시각을 한 줄로 적는다.
-fn model_detail(node: &Node) -> String {
+fn model_detail(node: &Node, lang: Lang) -> String {
+    let t = lang.text();
     let (node, error) = (&node.snap, &node.error);
     let llm = &node.llm;
     let memory = match (llm.vram_used_mb, node.hw.vram_total_mb) {
-        (0, _) if llm.state == LlmState::Offline && node.online => return "Ollama, LM Studio, llama.cpp, vLLM을 찾고 있습니다".into(),
-        (0, _) if llm.state == LlmState::Offline => return error.clone().unwrap_or_else(|| "응답을 기다리는 중입니다".into()),
-        (0, _) => return format!("설치된 모델 {}개", llm.installed.len()),
+        (0, _) if llm.state == LlmState::Offline && node.online => return t.searching_servers.into(),
+        (0, _) if llm.state == LlmState::Offline => return error.clone().unwrap_or_else(|| t.waiting_response.into()),
+        (0, _) => return lang.installed_count(llm.installed.len()),
         (used, Some(total)) if total > 0 => format!("VRAM {:.1} / {:.1}GB", gb(used), gb(total)),
         (used, _) => format!("VRAM {:.1}GB", gb(used)),
     };
     match llm.ttl_label.strip_prefix('~') {
-        Some(until) => format!("{memory}  ·  {until}까지 유지"),
+        Some(until) => format!("{memory}  ·  {}", lang.until_time(until)),
         None => memory,
     }
 }
@@ -391,6 +407,7 @@ struct Ui<'a> {
     brush: &'a ID2D1SolidColorBrush,
     fonts: &'a Fonts,
     p: &'static Palette,
+    t: &'static Text,
     flags: &'a UiFlags,
     w: f32,
     h: f32,
@@ -470,12 +487,12 @@ impl Ui<'_> {
         self.hit(rect(0.0, 0.0, self.w, HEADER_H), HitAction::DragHeader);
         self.text(&self.fonts.title, "Nody Pulse", rect(PAD + 4.0, 0.0, 130.0, HEADER_H), self.p.text, LEFT);
 
-        let (compact, pinned) = (self.flags.compact, self.flags.pinned);
+        let (compact, pinned, t) = (self.flags.compact, self.flags.pinned, self.t);
         let items = [
-            (glyph::HIDE, "숨기기", false, HitAction::HideToTray),
-            (if pinned { glyph::PINNED } else { glyph::PIN }, if pinned { "항상 위 끄기" } else { "항상 위에 표시" }, pinned, HitAction::TogglePin),
-            (if compact { glyph::EXPAND } else { glyph::SHRINK }, if compact { "자세히 보기" } else { "간단히 보기" }, false, HitAction::ToggleCompact),
-            (glyph::SETTINGS, "설정", false, HitAction::OpenSettings),
+            (glyph::HIDE, t.hide, false, HitAction::HideToTray),
+            (if pinned { glyph::PINNED } else { glyph::PIN }, if pinned { t.unpin } else { t.pin }, pinned, HitAction::TogglePin),
+            (if compact { glyph::EXPAND } else { glyph::SHRINK }, if compact { t.expand } else { t.compact }, false, HitAction::ToggleCompact),
+            (glyph::SETTINGS, t.settings, false, HitAction::OpenSettings),
         ];
         let mut tip = None;
         for (i, (icon, label, on, action)) in items.into_iter().enumerate() {
@@ -490,8 +507,8 @@ impl Ui<'_> {
         }
         // 아이콘만으로는 뜻을 알기 어려워 올려 두면 이름을 보여 준다.
         if let Some((right, label)) = tip {
-            let width = label.chars().map(|c| if c == ' ' { 4.0 } else { 11.5 }).sum::<f32>() + 20.0;
-            let left = (right - 15.0 - width / 2.0).min(self.w - 8.0 - width);
+            let width = label.chars().map(|c| if c == ' ' { 4.0 } else if c.is_ascii() { 7.0 } else { 11.5 }).sum::<f32>() + 20.0;
+            let left = (right - 15.0 - width / 2.0).min(self.w - 8.0 - width).max(8.0);
             let r = rect(left, 43.0, left + width, 67.0);
             self.round(r, 7.0, self.p.text);
             self.text(&self.fonts.small, label, r, self.p.card, CENTER);
@@ -499,13 +516,14 @@ impl Ui<'_> {
     }
 
     unsafe fn banner(&mut self, y: f32, update: &Update) {
+        let lang = self.flags.lang;
         let (text, button) = match update {
-            Update::Ready(tag) => (format!("{tag} 업데이트 준비 완료"), "다시 시작"),
-            Update::Manual(tag) => (format!("새 버전 {tag}"), "내려받기"),
+            Update::Ready(tag) => (lang.update_ready(tag), self.t.restart),
+            Update::Manual(tag) => (lang.update_manual(tag), self.t.download),
             Update::None => return,
         };
         self.round(rect(PAD, y, self.w - PAD, y + BANNER_H - GAP), 12.0, self.p.accent_soft);
-        let split = self.w - PAD - 88.0;
+        let split = self.w - PAD - 102.0;
         self.text(&self.fonts.strong, &text, rect(PAD + 14.0, y, split - 6.0, y + 44.0), self.p.accent_text, LEFT);
         self.button(rect(split, y + 7.0, self.w - PAD - 7.0, y + 37.0), button, true, HitAction::ApplyUpdate);
     }
@@ -519,9 +537,9 @@ impl Ui<'_> {
             let hover = self.hovered(&track);
             self.round(track, 11.0, if hover { self.p.fill_hover } else { self.p.track });
             self.dot(PAD + 18.0, middle, 3.5, if now.snap.online { self.p.good } else { self.p.dim });
-            self.text(&self.fonts.strong, &now.snap.name, rect(PAD + 32.0, track.top, self.w - 130.0, track.bottom), self.p.text, LEFT);
-            let count = format!("장비 {}대", nodes.len());
-            self.text(&self.fonts.small, &count, rect(self.w - 130.0, track.top, self.w - PAD - 32.0, track.bottom), self.p.sub, RIGHT);
+            self.text(&self.fonts.strong, &now.snap.name, rect(PAD + 32.0, track.top, self.w - 134.0, track.bottom), self.p.text, LEFT);
+            let count = self.flags.lang.devices_bar_count(nodes.len());
+            self.text(&self.fonts.small, &count, rect(self.w - 134.0, track.top, self.w - PAD - 32.0, track.bottom), self.p.sub, RIGHT);
             self.text(&self.fonts.icon, glyph::DOWN, rect(self.w - PAD - 28.0, track.top, self.w - PAD - 10.0, track.bottom), self.p.sub, CENTER);
             self.hit(track, HitAction::OpenDevices);
             return;
@@ -551,11 +569,11 @@ impl Ui<'_> {
 
     /// 상태 점과 글자, 오른쪽 끝에 서버 이름.
     unsafe fn status_line(&self, y: f32, node: &NodeSnapshot) {
-        let (label, c) = status(node.llm.state, self.p);
+        let (label, c) = status(node.llm.state, self.p, self.t);
         let (l, r) = (PAD + 16.0, self.w - PAD - 16.0);
         self.dot(l + 4.0, y + 9.0, 4.0, c);
-        self.text(&self.fonts.small, label, rect(l + 15.0, y, l + 90.0, y + 18.0), self.p.sub, LEFT);
-        self.text(&self.fonts.small, node.llm.servers(), rect(l + 90.0, y, r, y + 18.0), self.p.dim, RIGHT);
+        self.text(&self.fonts.small, label, rect(l + 15.0, y, l + 115.0, y + 18.0), self.p.sub, LEFT);
+        self.text(&self.fonts.small, node.llm.servers(), rect(l + 115.0, y, r, y + 18.0), self.p.dim, RIGHT);
     }
 
     unsafe fn llm(&mut self, y: f32, node: &Node) {
@@ -563,32 +581,32 @@ impl Ui<'_> {
         self.round(rect(PAD, y, self.w - PAD, y + LLM_H), 14.0, self.p.card);
         self.status_line(y + 14.0, snap);
         let (l, r) = (PAD + 16.0, self.w - PAD - 16.0);
-        self.text(&self.fonts.model, &model_title(snap), rect(l, y + 36.0, r, y + 62.0), self.p.text, LEFT);
+        self.text(&self.fonts.model, &model_title(snap, self.t), rect(l, y + 36.0, r, y + 62.0), self.p.text, LEFT);
         match node.notice() {
             Some(notice) => self.text(&self.fonts.notice, notice, rect(l, y + 62.0, r, y + 95.0), self.p.danger, LEFT),
             None if node.error.is_some() => {
-                let why = model_detail(node);
+                let why = model_detail(node, self.flags.lang);
                 self.text(&self.fonts.notice, &why, rect(l, y + 62.0, r, y + 95.0), self.p.sub, LEFT)
             }
-            None => self.text(&self.fonts.body, &model_detail(node), rect(l, y + 65.0, r, y + 83.0), self.p.sub, LEFT),
+            None => self.text(&self.fonts.body, &model_detail(node, self.flags.lang), rect(l, y + 65.0, r, y + 83.0), self.p.sub, LEFT),
         }
 
         let (top, bottom) = (y + 98.0, y + 134.0);
         let full = rect(l, top, r, bottom);
         let local = self.flags.active_node == ActiveNode::Local;
         match snap.llm.state {
-            LlmState::Offline if local => self.button(full, "Ollama 시작", true, HitAction::ToggleOllama),
-            LlmState::Offline => self.button(full, "연결 설정 열기", false, HitAction::OpenSettings),
+            LlmState::Offline if local => self.button(full, self.t.start_ollama, true, HitAction::ToggleOllama),
+            LlmState::Offline => self.button(full, self.t.open_conn_settings, false, HitAction::OpenSettings),
             LlmState::Loading => {
                 self.round(full, 10.0, self.p.fill);
-                self.text(&self.fonts.strong, "잠시만 기다려 주세요", full, self.p.dim, CENTER);
+                self.text(&self.fonts.strong, self.t.please_wait, full, self.p.dim, CENTER);
             }
             LlmState::Loaded if snap.llm.can_unload() => {
-                let split = r - 92.0;
-                self.button(rect(l, top, split - GAP, bottom), "모델 변경", true, HitAction::OpenModels);
-                self.button(rect(split, top, r, bottom), "내리기", false, HitAction::UnloadModel);
+                let split = r - 96.0;
+                self.button(rect(l, top, split - GAP, bottom), self.t.change_model, true, HitAction::OpenModels);
+                self.button(rect(split, top, r, bottom), self.t.unload, false, HitAction::UnloadModel);
             }
-            _ => self.button(full, "모델 선택", true, HitAction::OpenModels),
+            _ => self.button(full, self.t.select_model, true, HitAction::OpenModels),
         }
     }
 
@@ -598,7 +616,7 @@ impl Ui<'_> {
         let title = rect(PAD + 16.0, y + 30.0, self.w - PAD - 16.0, y + 52.0);
         match node.notice() {
             Some(notice) => self.text(&self.fonts.body, notice, title, self.p.danger, LEFT),
-            None => self.text(&self.fonts.title, &model_title(&node.snap), title, self.p.text, LEFT),
+            None => self.text(&self.fonts.title, &model_title(&node.snap, self.t), title, self.p.text, LEFT),
         }
     }
 
@@ -611,14 +629,14 @@ impl Ui<'_> {
             (Some(t), None, _) => format!("{t}°C"),
             // 내장 GPU는 전용 메모리가 거의 없어 적지 않는다.
             (None, Some(v), Some(total)) if total >= 512 => format!("{:.1} / {:.0}GB", gb(v), gb(total)),
-            _ if hw.gpus.is_empty() => "감지 안 됨".to_string(),
+            _ if hw.gpus.is_empty() => self.t.not_detected.to_string(),
             _ => String::new(),
         };
         let gpu_label = match hw.gpus.len() {
             0 | 1 => "GPU".to_string(),
             n => format!("GPU {}/{n}", index + 1),
         };
-        let cores = hw.cpu_sub.replace(" cores", "코어");
+        let cores = self.flags.lang.cores(&hw.cpu_sub);
         let memory = if hw.ram_total_mb > 0 {
             format!("{:.1} / {:.0}GB", gb(hw.ram_used_mb), gb(hw.ram_total_mb))
         } else {
@@ -626,7 +644,7 @@ impl Ui<'_> {
         };
         let cells = [
             ("CPU".to_string(), Some(hw.cpu_pct), cores, history.points(|s| Some(s.cpu))),
-            ("메모리".to_string(), Some(hw.ram_pct), memory, history.points(|s| Some(s.ram))),
+            (self.t.memory.to_string(), Some(hw.ram_pct), memory, history.points(|s| Some(s.ram))),
             (gpu_label, gpu.pct, gpu_detail, history.points(|s| s.gpus.get(index).copied().flatten())),
         ];
 
@@ -687,10 +705,15 @@ impl Ui<'_> {
 
     unsafe fn footer(&self, snaps: &Snapshots, node: &NodeSnapshot) {
         let (top, bottom) = (self.h - FOOTER_H, self.h);
-        let own = format!("v{}  ·  위젯 {:.0}MB", env!("CARGO_PKG_VERSION"), snaps.local.snap.self_ram_kb as f64 / 1024.0);
-        self.text(&self.fonts.small, &own, rect(PAD + 4.0, top, 160.0, bottom), self.p.dim, LEFT);
+        let own = format!(
+            "v{}  ·  {} {:.0}MB",
+            env!("CARGO_PKG_VERSION"),
+            self.t.widget_label,
+            snaps.local.snap.self_ram_kb as f64 / 1024.0
+        );
+        self.text(&self.fonts.small, &own, rect(PAD + 4.0, top, 185.0, bottom), self.p.dim, LEFT);
         if let Some(gpu) = node.hw.gpus.get(self.flags.gpu_index) {
-            self.text(&self.fonts.small, &gpu.name, rect(160.0, top, self.w - PAD - 4.0, bottom), self.p.dim, RIGHT);
+            self.text(&self.fonts.small, &gpu.name, rect(185.0, top, self.w - PAD - 4.0, bottom), self.p.dim, RIGHT);
         }
     }
 
@@ -704,13 +727,14 @@ impl Ui<'_> {
             Row {
                 dot: None,
                 label: m.name.clone(),
-                info: if selected { "사용 중".into() } else { info },
+                info: if selected { self.t.status_loaded.into() } else { info },
                 selected,
                 action: HitAction::PickModel(m.clone()),
             }
         });
         let info_w = if several_servers { 134.0 } else { 76.0 };
-        self.sheet("모델 선택", &format!("{}개 설치됨", models.len()), "바꿀 수 있는 설치 모델이 없습니다", rows.collect(), info_w);
+        let count = self.flags.lang.sheet_installed_count(models.len());
+        self.sheet(self.t.select_model, &count, self.t.no_switchable_models, rows.collect(), info_w);
     }
 
     /// 장비마다 지금 쓰는 모델과 사용률을 한눈에 보여 준다.
@@ -719,12 +743,12 @@ impl Ui<'_> {
             let (snap, hw) = (&node.snap, &node.snap.hw);
             let usage = hw.gpu_pct.map_or(format!("CPU {}%", hw.cpu_pct), |p| format!("GPU {p}%"));
             let info = match snap.llm.state {
-                _ if !snap.online => "연결 안 됨".to_string(),
+                _ if !snap.online => self.t.disconnected.to_string(),
                 LlmState::Loaded => format!("{}  ·  {usage}", snap.llm.active_title().unwrap_or_default()),
-                state => format!("{}  ·  {usage}", status(state, self.p).0),
+                state => format!("{}  ·  {usage}", status(state, self.p, self.t).0),
             };
             Row {
-                dot: Some(if snap.online { status(snap.llm.state, self.p).1 } else { self.p.dim }),
+                dot: Some(if snap.online { status(snap.llm.state, self.p, self.t).1 } else { self.p.dim }),
                 label: snap.name.clone(),
                 info,
                 selected: id == self.flags.active_node,
@@ -732,7 +756,8 @@ impl Ui<'_> {
             }
         });
         let rows: Vec<_> = rows.collect();
-        self.sheet("장비 선택", &format!("{}대", rows.len()), "", rows, 190.0);
+        let count = self.flags.lang.devices_short_count(rows.len());
+        self.sheet(self.t.select_device, &count, "", rows, 190.0);
     }
 
     /// 아래에서 올라온 목록. 바깥을 누르면 닫힌다.

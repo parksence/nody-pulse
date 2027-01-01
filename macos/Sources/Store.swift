@@ -33,11 +33,14 @@ final class Store: ObservableObject {
     @Published var update = UpdateState.none
     @Published var isSharing = false
     @Published var shareError: String?
+    @Published var lang = Lang.resolve(Config.text(Key.language))
 
     var isVisible = true
     var onChange: () -> Void = {}
     /// 메모리가 모자랄 것 같을 때 사용자에게 묻는다. 테스트에서는 바꿔 끼운다.
-    var confirm: (InstalledModel, (need: UInt64, free: UInt64)) -> Bool = Store.askUser
+    lazy var confirm: (InstalledModel, (need: UInt64, free: UInt64)) -> Bool = { [weak self] m, s in
+        Store.askUser(m, s, lang: self?.lang ?? .en)
+    }
 
     let updater = Updater(current: Bundle.main.bundleURL, version: appVersion, base: Config.text(Key.updateBase))
     private let client = LlmClient()
@@ -61,6 +64,7 @@ final class Store: ObservableObject {
 
     func start() {
         Config.migrateIfNeeded()
+        syncLanguage()
         syncDevices()
         syncShare()
         lastSettingsKey = settingsSignature()
@@ -108,13 +112,21 @@ final class Store: ObservableObject {
             String(Config.flag(Key.share)),
             String(Config.int(Key.sharePort, default: ShareNet.defaultPort)),
             Config.text(Key.agentBinary),
+            Config.text(Key.language),
         ].joined(separator: "|")
+    }
+
+    func syncLanguage() {
+        let next = Lang.resolve(Config.text(Key.language))
+        if lang != next { lang = next }
+        if local.name != next.text.thisMac { local.name = next.text.thisMac }
     }
 
     func reloadSettings(force: Bool = false) {
         let sig = settingsSignature()
         guard force || sig != lastSettingsKey else { return }
         lastSettingsKey = sig
+        syncLanguage()
         syncDevices()
         syncShare()
         Task {
@@ -195,17 +207,16 @@ final class Store: ObservableObject {
 
     /// 연결 코드를 클립보드에 복사하고 안내 문구를 돌려준다.
     func copyConnectionCode() -> (ok: Bool, message: String) {
+        let t = lang.text
         guard isSharing else {
-            return (false, shareError ?? "공유가 켜져 있지 않습니다.")
+            return (false, shareError ?? t.shareNotOn)
         }
         guard let (code, reach) = connectionCode() else {
-            return (false, "이 Mac의 네트워크 주소를 찾지 못했습니다. 인터넷 연결을 확인해 주세요.")
+            return (false, t.noNetworkAddr)
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(code, forType: .string)
-        let hint = reach == .tailscale
-            ? "연결 코드를 복사했습니다. 같은 Tailscale 네트워크라면 밖에서도 연결됩니다."
-            : "연결 코드를 복사했습니다. 같은 공유기 안에서만 연결됩니다."
+        let hint = reach == .tailscale ? t.copiedTailscaleShort : t.copiedLanShort
         return (true, hint)
     }
 
@@ -223,9 +234,9 @@ final class Store: ObservableObject {
             return error.localizedDescription
         }
         switch update {
-        case .none: return "최신 버전(v\(appVersion))을 쓰고 있습니다"
-        case let .ready(tag): return "\(tag) 업데이트가 준비됐습니다. 위젯에서 '다시 시작'을 누르면 적용됩니다"
-        case let .manual(tag): return "\(tag) 버전이 나왔습니다. 이 위치에는 자동으로 설치할 수 없어 직접 내려받아야 합니다"
+        case .none: return lang.updateUpToDate(appVersion)
+        case let .ready(tag): return lang.updateReadyMsg(tag)
+        case let .manual(tag): return lang.updateManualMsg(tag)
         }
     }
 
@@ -293,7 +304,7 @@ final class Store: ObservableObject {
 
     private func job(_ label: String, _ work: @escaping (LlmClient) async throws -> Void) {
         let which = active
-        guard node.busy == nil else { return notice(which, "다른 모델 작업이 끝난 뒤 다시 시도해 주세요") }
+        guard node.busy == nil else { return notice(which, lang.text.busyNotice) }
         edit(which) {
             $0.busy = label
             $0.notice = nil
@@ -345,16 +356,14 @@ final class Store: ObservableObject {
         }
     }
 
-    private static func askUser(_ m: InstalledModel, _ s: (need: UInt64, free: UInt64)) -> Bool {
+    private static func askUser(_ m: InstalledModel, _ s: (need: UInt64, free: UInt64), lang: Lang) -> Bool {
+        let t = lang.text
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "메모리가 부족할 수 있습니다"
-        alert.informativeText = String(
-            format: "%@에 약 %.1fGB가 필요한데 쓸 수 있는 양은 %.1fGB입니다. 느려지거나 실패할 수 있습니다.",
-            m.name, Double(s.need) / 1024, Double(s.free) / 1024
-        )
-        alert.addButton(withTitle: "취소")
-        alert.addButton(withTitle: "그래도 올리기")
+        alert.messageText = t.memWarnTitle
+        alert.informativeText = lang.memoryShortageBody(model: m.name, needGb: Double(s.need) / 1024, freeGb: Double(s.free) / 1024)
+        alert.addButton(withTitle: t.cancel)
+        alert.addButton(withTitle: t.loadAnyway)
         NSApp.activate(ignoringOtherApps: true)
         return alert.runModal() == .alertSecondButtonReturn
     }
@@ -363,7 +372,7 @@ final class Store: ObservableObject {
         let loaded = node.llm.loaded
         guard node.llm.canUnload else { return }
         let remoteDevice = device(for: active)
-        job("모델 내리는 중") { client in
+        job(lang.text.unloadingModel) { client in
             if let remoteDevice {
                 try await client.remotePost(remoteDevice, "/llm/unload", [:])
             } else {
@@ -383,7 +392,7 @@ final class Store: ObservableObject {
                 "/opt/homebrew/bin/ollama", "/usr/local/bin/ollama", "/Applications/Ollama.app/Contents/Resources/ollama",
             ]
             guard let bin = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else {
-                return notice(.local, "Ollama를 찾지 못했습니다. 설치되어 있는지 확인해 주세요")
+                return notice(.local, lang.text.ollamaMissing)
             }
             p.executableURL = URL(fileURLWithPath: bin)
             p.arguments = ["serve"]

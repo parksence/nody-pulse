@@ -59,6 +59,11 @@ func testDeviceCodes() {
     let t1 = ShareNet.randomToken(), t2 = ShareNet.randomToken()
     check(t1?.count == 48 && t1 != t2, "난수 토큰 생성")
     check(ShareNet.isTailscale("100.101.2.3") && !ShareNet.isTailscale("100.128.0.1"), "Tailscale 대역 판별")
+    check(Lang.resolve("auto", system: "ko-KR") == .ko && Lang.resolve("auto", system: "en-US") == .en &&
+          Lang.resolve("auto", system: "ja-JP") == .ja && Lang.resolve("auto", system: "zh-Hans-CN") == .zhCn &&
+          Lang.resolve("auto", system: "zh-Hant-TW") == .zhTw && Lang.resolve("auto", system: "es-ES") == .es &&
+          Lang.resolve("auto", system: "de-DE") == .de && Lang.resolve("auto", system: "fr-FR") == .fr &&
+          Lang.resolve("auto", system: "pt-BR") == .en && Lang.resolve("ja", system: "ko-KR") == .ja, "8개 언어 판별")
 }
 
 func httpStatus(_ url: String, token: String) async -> Int {
@@ -117,7 +122,7 @@ func httpStatus(_ url: String, token: String) async -> Int {
         Key.ollamaURL: "http://127.0.0.1:21434/", Key.lmStudioURL: "http://127.0.0.1:21234",
         Key.llamaCppURL: "http://127.0.0.1:28080", Key.vllmURL: "http://127.0.0.1:1",
         Key.devices: [gpuWrongCode], Key.checkUpdates: false, Key.agentBinary: agentBin,
-        Key.share: false, Key.sharePort: 39436,
+        Key.share: false, Key.sharePort: 39436, Key.language: "ko",
     ]) { $1 }, forName: UserDefaults.argumentDomain)
 
     let store = Store()
@@ -199,6 +204,12 @@ func httpStatus(_ url: String, token: String) async -> Int {
     store.compact = false
     store.update = .ready("v9.9.9")
     await shot(store, "6-update")
+    for (code, file) in [("en", "7-en"), ("ja", "8-ja"), ("de", "9-de")] {
+        domain[Key.language] = code
+        UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+        store.syncLanguage()
+        await shot(store, file)
+    }
     await testUpdater()
     print("PASS")
     exit(0)

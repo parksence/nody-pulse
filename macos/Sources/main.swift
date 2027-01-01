@@ -50,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.appearance = name.flatMap(NSAppearance.init(named:))
         }
         store.reloadSettings()
+        settings?.title = store.lang.text.settingsTitle
     }
 
     // MARK: 업데이트
@@ -64,18 +65,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         store.stopShare()
         do { try store.updater.install() } catch {
-            show("업데이트를 적용하지 못해 지금 버전을 그대로 씁니다", error.localizedDescription)
+            show(store.lang.text.updateApplyErr, error.localizedDescription)
         }
         if relaunch { store.updater.relaunchAfterExit() }
     }
 
     @objc private func checkUpdate() {
-        Task { show("업데이트", await store.checkUpdate()) }
+        Task { show(store.lang.text.updateTitle, await store.checkUpdate()) }
     }
 
     @objc private func copyShareCode() {
+        let t = store.lang.text
         let res = store.copyConnectionCode()
-        show(res.ok ? "연결 코드를 복사했습니다" : "연결 코드", res.message)
+        show(res.ok ? t.codeCopiedTitle : t.codeTitle, res.message)
     }
 
     private func show(_ title: String, _ text: String) {
@@ -107,7 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let title = " CPU \(store.local.hw.cpuPct)%"
         if btn.title != title { btn.title = title }
-        btn.toolTip = llm.title ?? "로드된 모델 없음"
+        btn.toolTip = llm.title ?? store.lang.text.noLoadedModel
     }
 
     private static func icon(_ state: LlmState) -> NSImage {
@@ -139,6 +141,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
+        let lang = store.lang
+        let t = lang.text
         func add(_ title: String, _ action: Selector?, to m: NSMenu, on: Bool = false, value: Any? = nil) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
@@ -148,17 +152,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         switch store.update {
         case .none: break
-        case let .ready(tag): add("다시 시작해 \(tag)로 업데이트", #selector(applyUpdate), to: menu)
-        case let .manual(tag): add("새 버전 \(tag) 내려받기", #selector(applyUpdate), to: menu)
+        case let .ready(tag): add(lang.menuRestartUpdate(tag), #selector(applyUpdate), to: menu)
+        case let .manual(tag): add(lang.menuDownloadUpdate(tag), #selector(applyUpdate), to: menu)
         }
         if store.update != .none { menu.addItem(.separator()) }
-        add(panel.isVisible ? "위젯 숨기기" : "위젯 보이기", #selector(togglePanel), to: menu)
+        add(panel.isVisible ? t.hideWidget : t.showWidget, #selector(togglePanel), to: menu)
         if !store.remotes.isEmpty {
             let devicesMenu = NSMenu()
             for item in store.allNodes {
                 add(item.node.name, #selector(pickDevice), to: devicesMenu, on: item.id == store.active, value: item.id)
             }
-            add("장비 선택", nil, to: menu)
+            add(t.selectDevice, nil, to: menu)
             menu.items.last?.submenu = devicesMenu
         }
         let models = NSMenu()
@@ -166,19 +170,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for m in llm.installed {
             add("\(m.name)  \(m.sizeText)", #selector(pickModel), to: models, on: llm.isLoaded(m), value: m.id)
         }
-        if models.items.isEmpty { add("설치된 모델 없음", nil, to: models) }
-        add("모델 변경", nil, to: menu)
+        if models.items.isEmpty { add(t.noInstalledModels, nil, to: models) }
+        add(t.changeModel, nil, to: menu)
         menu.items.last?.submenu = models
-        add("모델 내리기", #selector(unload), to: menu)
-        add(store.local.llm.ollamaOnline ? "Ollama 중지" : "Ollama 시작", #selector(toggleOllama), to: menu)
+        add(t.unloadModel, #selector(unload), to: menu)
+        add(store.local.llm.ollamaOnline ? t.stopOllama : t.startOllama, #selector(toggleOllama), to: menu)
         menu.addItem(.separator())
-        add("로그인할 때 함께 실행", #selector(toggleLogin), to: menu, on: LoginItem.isOn)
+        add(t.autostartMac, #selector(toggleLogin), to: menu, on: LoginItem.isOn)
         if store.isSharing {
-            add("이 Mac의 연결 코드 복사", #selector(copyShareCode), to: menu)
+            add(t.copyMacCode, #selector(copyShareCode), to: menu)
         }
-        add("설정…", #selector(openSettings), to: menu)
-        add("업데이트 확인", #selector(checkUpdate), to: menu)
-        add("종료", #selector(quit), to: menu)
+        add(t.settingsEllipsis, #selector(openSettings), to: menu)
+        add(t.checkUpdates, #selector(checkUpdate), to: menu)
+        add(t.quit, #selector(quit), to: menu)
         return menu
     }
 
@@ -200,18 +204,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc private func toggleLogin() {
         guard let message = LoginItem.set(!LoginItem.isOn) else { return }
-        show("자동 실행", message)
+        show(store.lang.text.autostartTitle, message)
     }
 
     @objc private func openSettings() {
         if settings == nil {
             let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(store: store)))
-            w.title = "Nody Pulse 설정"
+            w.title = store.lang.text.settingsTitle
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
             w.center()
             settings = w
         }
+        settings?.title = store.lang.text.settingsTitle
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
     }

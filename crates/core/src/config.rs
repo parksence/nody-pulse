@@ -36,6 +36,8 @@ pub struct AppConfig {
     pub check_updates: bool,
     /// 화면 모드: "auto"(Windows 설정을 따름), "light", "dark"
     pub theme: String,
+    /// 언어: "auto"(시스템 설정을 따름), "ko", "en", "ja", "zh-CN", "zh-TW", "es", "de", "fr"
+    pub language: String,
 }
 
 impl Default for AppConfig {
@@ -63,6 +65,7 @@ impl Default for AppConfig {
             vram_alert_pct: 95,
             check_updates: true,
             theme: "auto".into(),
+            language: "auto".into(),
         }
     }
 }

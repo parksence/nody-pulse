@@ -6,6 +6,7 @@ use nody_pulse_agent::share;
 use nody_pulse_agent::{Options, Server};
 use nody_pulse_core::config::AppConfig;
 use nody_pulse_core::device::Device;
+use nody_pulse_core::i18n::Lang;
 use nody_pulse_core::llm::{Endpoints, LlmControl};
 use nody_pulse_core::model::{LlmSnapshot, LlmState, NodeSnapshot};
 use nody_pulse_core::monitor::History;
@@ -126,9 +127,12 @@ impl AppShared {
         wake_remote: Sender<Wake>,
         ask_update: Sender<()>,
     ) -> Arc<Self> {
+        let lang = Lang::resolve(&config.language, &crate::platform::system_locale());
+        let mut local = NodeSnapshot::local_default();
+        local.name = lang.text().this_pc.to_string();
         Arc::new(Self {
             snapshots: RwLock::new(Snapshots {
-                local: Node::new(NodeSnapshot::local_default()),
+                local: Node::new(local),
                 remotes: remote_nodes(&config, Vec::new()),
                 update: Update::None,
             }),
@@ -152,6 +156,10 @@ impl AppShared {
 
     pub fn config(&self) -> Arc<AppConfig> {
         Arc::clone(&self.config.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn lang(&self) -> Lang {
+        Lang::resolve(&self.config().language, &crate::platform::system_locale())
     }
 
     pub fn read(&self) -> RwLockReadGuard<'_, Snapshots> {
@@ -180,6 +188,10 @@ impl AppShared {
             let old = std::mem::take(&mut s.remotes);
             s.remotes = remote_nodes(&next, old);
         }
+        if prev.language != next.language {
+            let lang = Lang::resolve(&next.language, &crate::platform::system_locale());
+            self.write().local.snap.name = lang.text().this_pc.to_string();
+        }
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
         self.sync_server();
         self.post(WM_APP_CONFIG);
@@ -188,11 +200,12 @@ impl AppShared {
 
     /// 설정에 맞춰 공유 서버를 켜거나 끄고, 값이 바뀌었으면 다시 띄운다.
     pub fn sync_server(&self) {
+        let t = self.lang().text();
         let mut cfg = (*self.config()).clone();
         if cfg.share && cfg.share_token.len() < nody_pulse_agent::MIN_TOKEN {
             match share::random_token() {
-                Ok(t) => cfg.share_token = t,
-                Err(e) => return self.balloon("다른 장비에서 보기", e),
+                Ok(tok) => cfg.share_token = tok,
+                Err(e) => return self.balloon(t.sec_share_pc, e),
             }
             let _ = cfg.save(&self.config_path);
             *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg.clone());
@@ -211,7 +224,7 @@ impl AppShared {
         if let Some(opts) = want {
             match Server::start(opts.clone()) {
                 Ok(s) => *server = Some((opts, s)),
-                Err(e) => self.balloon("다른 장비에서 보기를 켜지 못했습니다", e),
+                Err(e) => self.balloon(t.share_failed_title, e),
             }
         }
     }

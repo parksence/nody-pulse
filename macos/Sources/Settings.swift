@@ -19,6 +19,7 @@ enum Key {
     static let swapUnload = "swapUnload"
     static let checkUpdates = "checkUpdates"
     static let theme = "theme"
+    static let language = "language"
     static let updateBase = "updateBase"
     static let topLeft = "panelTopLeft"
 }
@@ -34,6 +35,7 @@ enum Config {
         Key.swapUnload: true,
         Key.checkUpdates: true,
         Key.theme: "auto",
+        Key.language: "auto",
     ]
 
     static func text(_ key: String) -> String {

@@ -160,7 +160,7 @@ pub fn run() -> windows::core::Result<()> {
             ..Default::default()
         });
 
-        let flags = UiFlags { compact: config.start_compact, pinned: config.start_pinned, ..Default::default() };
+        let flags = UiFlags { compact: config.start_compact, pinned: config.start_pinned, lang: shared.lang(), ..Default::default() };
         let topmost = if flags.pinned { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
 
         // 저장된 위치가 지금 연결된 모니터 안일 때만 쓴다.
@@ -193,7 +193,7 @@ pub fn run() -> windows::core::Result<()> {
         let scale = scale_for(hwnd, &config);
         let state = WindowState {
             shared: Arc::clone(&shared),
-            renderer: PulseRenderer::new()?,
+            renderer: PulseRenderer::new(shared.lang())?,
             flags,
             tray,
             tray_models: Vec::new(),
@@ -220,14 +220,16 @@ pub fn run() -> windows::core::Result<()> {
         ];
         std::thread::spawn(move || worker::remote_loop(d, remote_rx));
         std::thread::spawn(move || updater::run(c, update_rx));
+        let lang = shared.lang();
+        let t = lang.text();
         if updated {
-            shared.balloon("업데이트 완료", concat!("v", env!("CARGO_PKG_VERSION"), " 버전으로 실행했습니다."));
+            shared.balloon(t.update_done_title, lang.updated_to(env!("CARGO_PKG_VERSION")));
         }
         if !config_ok {
-            shared.notice(ActiveNode::Local, "설정 파일에 오류가 있어 기본값으로 실행합니다");
+            shared.notice(ActiveNode::Local, t.config_err_default);
         }
         if !hotkey_ok {
-            shared.balloon("단축키", "Win+Shift+L을 다른 프로그램이 쓰고 있어 트레이 아이콘으로만 여닫을 수 있습니다.");
+            shared.balloon(t.hotkey_title, t.hotkey_taken);
         }
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -251,7 +253,7 @@ pub fn run() -> windows::core::Result<()> {
         // 받아 둔 새 버전은 그냥 종료할 때도 바꿔 두어, 다음에 켤 때 바로 쓰게 한다.
         let installed = shared.staged().map(|s| updater::install(&s));
         if let Some(Err(e)) = &installed {
-            let text = HSTRING::from(format!("업데이트를 적용하지 못해 지금 버전을 그대로 씁니다.\n\n{e}"));
+            let text = HSTRING::from(format!("{}\n\n{e}", shared.lang().text().update_apply_err));
             MessageBoxW(None, &text, w!("Nody Pulse"), MB_OK | MB_ICONWARNING);
         }
         if let (true, Ok(exe)) = (shared.relaunch.load(Ordering::Relaxed), exe) {
@@ -349,13 +351,12 @@ fn pick_model(hwnd: HWND, model: InstalledModel) {
         vram_shortage(model.size_bytes, snap.hw.vram_total_mb, snap.hw.vram_used_mb, reclaim)
     };
     if let Some((need, free)) = shortage {
+        let lang = shared.lang();
         let gb = |mb: u64| mb as f64 / 1024.0;
-        let text = HSTRING::from(format!(
-            "{}\n\n약 {:.1}GB가 필요한데 쓸 수 있는 VRAM은 {:.1}GB입니다.\n일부가 시스템 메모리로 넘어가 느려지거나 실패할 수 있습니다.\n\n그래도 올릴까요?",
-            model.name, gb(need), gb(free)
-        ));
+        let text = HSTRING::from(lang.vram_shortage_body(&model.name, gb(need), gb(free)));
+        let title = HSTRING::from(lang.text().vram_warn_title);
         let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST;
-        if unsafe { MessageBoxW(hwnd, &text, w!("VRAM이 부족할 수 있습니다"), style) } != IDYES {
+        if unsafe { MessageBoxW(hwnd, &text, &title, style) } != IDYES {
             return;
         }
     }
@@ -425,15 +426,16 @@ fn apply_action(hwnd: HWND, action: HitAction) {
 
 unsafe fn show_tray_menu(hwnd: HWND) {
     // 메뉴가 떠 있는 동안에도 wnd_proc가 돌기 때문에 필요한 값만 복사하고 바로 놓는다.
-    let Some((visible, flags, models, update, sharing)) = with_app(|st| {
+    let Some((visible, flags, models, update, sharing, lang)) = with_app(|st| {
         let s = st.shared.read();
         let llm = &s.node(st.flags.active_node).snap.llm;
         let models: Vec<_> = llm.installed.iter().map(|m| (m.clone(), llm.is_loaded(m))).collect();
         st.tray_models = models.iter().map(|(m, _)| m.clone()).collect();
-        (st.shared.is_visible(), st.flags.clone(), models, s.update.clone(), st.shared.config().share)
+        (st.shared.is_visible(), st.flags.clone(), models, s.update.clone(), st.shared.config().share, st.shared.lang())
     }) else {
         return;
     };
+    let t = lang.text();
     let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
     let Ok(menu) = CreatePopupMenu() else { return };
     let item = |flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
@@ -445,40 +447,40 @@ unsafe fn show_tray_menu(hwnd: HWND) {
 
     match &update {
         Update::None => {}
-        Update::Ready(tag) => item(MF_STRING, CMD_UPDATE, &format!("다시 시작해 {tag}로 업데이트")),
-        Update::Manual(tag) => item(MF_STRING, CMD_UPDATE, &format!("새 버전 {tag} 내려받기")),
+        Update::Ready(tag) => item(MF_STRING, CMD_UPDATE, &lang.tray_restart_update(tag)),
+        Update::Manual(tag) => item(MF_STRING, CMD_UPDATE, &lang.tray_download_update(tag)),
     }
     if update != Update::None {
         line();
     }
-    item(MF_STRING, CMD_TOGGLE_VIS, if visible { "위젯 숨기기\tWin+Shift+L" } else { "위젯 보이기\tWin+Shift+L" });
-    item(checked(flags.compact), CMD_TOGGLE_COMPACT, "간단히 보기");
-    item(checked(flags.pinned), CMD_TOGGLE_PIN, "항상 위에 표시");
-    item(checked(flags.locked), CMD_TOGGLE_LOCK, "클릭 통과");
+    item(MF_STRING, CMD_TOGGLE_VIS, &format!("{}\tWin+Shift+L", if visible { t.hide_widget } else { t.show_widget }));
+    item(checked(flags.compact), CMD_TOGGLE_COMPACT, t.compact);
+    item(checked(flags.pinned), CMD_TOGGLE_PIN, t.pin);
+    item(checked(flags.locked), CMD_TOGGLE_LOCK, t.click_through);
     line();
 
     if let Ok(sub) = CreatePopupMenu() {
         if models.is_empty() {
-            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, w!("설치된 모델 없음"));
+            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &HSTRING::from(t.no_installed_models));
         }
         for (i, (m, loaded)) in models.iter().enumerate() {
             let text = HSTRING::from(format!("{}\t{}", m.name, m.size_gb_str()));
             let _ = AppendMenuW(sub, checked(*loaded), CMD_MODEL_BASE + i, &text);
         }
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("모델 변경"));
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(t.change_model));
     }
-    item(MF_STRING, CMD_UNLOAD_LLM, "모델 내리기");
-    item(MF_STRING, CMD_TOGGLE_OLLAMA, "Ollama 시작/중지");
+    item(MF_STRING, CMD_UNLOAD_LLM, t.unload_model);
+    item(MF_STRING, CMD_TOGGLE_OLLAMA, t.toggle_ollama);
     line();
-    item(checked(platform::autostart_enabled()), CMD_AUTOSTART, "Windows 시작 시 실행");
+    item(checked(platform::autostart_enabled()), CMD_AUTOSTART, t.autostart_win);
     if sharing {
-        item(MF_STRING, CMD_COPY_CODE, "이 PC의 연결 코드 복사");
+        item(MF_STRING, CMD_COPY_CODE, t.copy_pc_code);
     }
-    item(MF_STRING, CMD_SETTINGS, "설정…");
-    item(MF_STRING, CMD_OPEN_CONFIG, "설정 파일 열기");
-    item(MF_STRING, CMD_CHECK_UPDATE, "업데이트 확인");
+    item(MF_STRING, CMD_SETTINGS, t.settings_ellipsis);
+    item(MF_STRING, CMD_OPEN_CONFIG, t.open_config);
+    item(MF_STRING, CMD_CHECK_UPDATE, t.check_updates);
     line();
-    item(MF_STRING, CMD_QUIT, "종료");
+    item(MF_STRING, CMD_QUIT, t.quit);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -519,7 +521,7 @@ fn run_command(hwnd: HWND, id: usize) {
         CMD_AUTOSTART => {
             if let Err(e) = platform::set_autostart(!platform::autostart_enabled()) {
                 if let Some(s) = shared() {
-                    s.balloon("자동 실행", e);
+                    s.balloon(s.lang().text().autostart_title, e);
                 }
             }
         }
@@ -569,6 +571,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_APP_CONFIG => {
             with_app(|st| {
                 st.scale = scale_for(hwnd, &st.shared.config());
+                st.flags.lang = st.shared.lang();
                 let gone = match st.flags.active_node {
                     ActiveNode::Local => false,
                     ActiveNode::Remote(id) => st.shared.read().remotes.iter().all(|(d, _)| device_id(d) != id),

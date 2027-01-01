@@ -5,6 +5,7 @@ use nody_pulse_core::model::LlmState;
 use std::mem::size_of;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND};
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{
@@ -89,6 +90,17 @@ pub fn open(target: &str) {
 /// 앱이 스스로 다시 실행했다는 표시. 이전 프로세스가 끝나기를 기다렸다가 뜬다.
 pub const UPDATED_ARG: &str = "--updated";
 pub const RESTARTED_ARG: &str = "--restarted";
+
+/// Windows 사용자 표시 언어(BCP-47, 예: "ko-KR", "en-US").
+pub fn system_locale() -> String {
+    let mut buf = [0u16; 85];
+    let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+    if len > 1 {
+        String::from_utf16_lossy(&buf[..(len as usize - 1)])
+    } else {
+        "en-US".to_string()
+    }
+}
 
 /// Windows의 앱 색상 설정이 어두운 모드인지.
 pub fn system_dark() -> bool {

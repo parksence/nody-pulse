@@ -58,6 +58,7 @@ struct WidgetView: View {
 
     private var node: NodeState { store.node }
     private var llm: LlmSnapshot { node.llm }
+    private var t: LangText { store.lang.text }
     private var sheetOpen: Bool { store.sheet != .none && !store.compact }
 
     var body: some View {
@@ -95,19 +96,19 @@ struct WidgetView: View {
         HStack(spacing: 2) {
             Text("Nody Pulse").font(.system(size: 14, weight: .semibold))
             Spacer()
-            IconButton(symbol: "gearshape", label: "설정", action: actions.settings)
+            IconButton(symbol: "gearshape", label: t.settings, action: actions.settings)
             IconButton(
                 symbol: store.compact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left",
-                label: store.compact ? "자세히 보기" : "간단히 보기"
+                label: store.compact ? t.expand : t.compact
             ) {
                 store.compact.toggle()
                 store.sheet = .none
             }
-            IconButton(symbol: store.pinned ? "pin.fill" : "pin", label: store.pinned ? "항상 위 끄기" : "항상 위에 표시", on: store.pinned) {
+            IconButton(symbol: store.pinned ? "pin.fill" : "pin", label: store.pinned ? t.unpin : t.pin, on: store.pinned) {
                 store.pinned.toggle()
                 actions.pin()
             }
-            IconButton(symbol: "minus", label: "숨기기", action: actions.hide)
+            IconButton(symbol: "minus", label: t.hide, action: actions.hide)
         }
         .padding(.leading, 16).padding(.trailing, 10)
         .frame(height: 48)
@@ -116,8 +117,8 @@ struct WidgetView: View {
     @ViewBuilder private var banner: some View {
         switch store.update {
         case .none: EmptyView()
-        case let .ready(tag): bannerRow("\(tag) 업데이트 준비 완료", "다시 시작")
-        case let .manual(tag): bannerRow("새 버전 \(tag)", "내려받기")
+        case let .ready(tag): bannerRow(store.lang.updateReady(tag), t.restart)
+        case let .manual(tag): bannerRow(store.lang.updateManual(tag), t.download)
         }
     }
 
@@ -134,7 +135,7 @@ struct WidgetView: View {
     @ViewBuilder private var deviceBar: some View {
         let nodes = store.allNodes
         if nodes.count > maxTabs {
-            DeviceSelectorBar(name: node.name, online: node.online, count: nodes.count) {
+            DeviceSelectorBar(name: node.name, online: node.online, countLabel: store.lang.devicesBarCount(nodes.count)) {
                 store.compact = false
                 store.sheet = .devices
             }
@@ -172,22 +173,22 @@ struct WidgetView: View {
     private var title: String {
         switch llm.state {
         case .loaded, .loading: return llm.title ?? ""
-        case .idle: return "올려 둔 모델 없음"
-        case .offline: return node.online ? "실행 중인 LLM 없음" : "장비에 연결되지 않음"
+        case .idle: return t.noLoadedModel
+        case .offline: return node.online ? t.noLlmRunning : t.deviceOffline
         }
     }
 
     private var detail: String {
         guard llm.vramUsedMb > 0 else {
-            if llm.state != .offline { return "설치된 모델 \(llm.installed.count)개" }
-            if !node.online { return node.error ?? "응답을 기다리는 중입니다" }
-            return "Ollama, LM Studio, llama.cpp, vLLM을 찾고 있습니다"
+            if llm.state != .offline { return store.lang.installedCount(llm.installed.count) }
+            if !node.online { return node.error ?? t.waitingResponse }
+            return t.searchingServers
         }
-        var text = String(format: "통합 메모리 %.1fGB", gb(llm.vramUsedMb))
+        var text = String(format: "%@ %.1fGB", t.unifiedMemory, gb(llm.vramUsedMb))
         if store.active != .local {
             text = String(format: "VRAM %.1f", gb(llm.vramUsedMb)) + (node.hw.vramTotalMb.map { String(format: " / %.1fGB", gb($0)) } ?? "GB")
         }
-        if let ttl = llm.loaded.first?.ttlLabel, ttl.hasPrefix("~") { text += "  ·  \(ttl.dropFirst())까지 유지" }
+        if let ttl = llm.loaded.first?.ttlLabel, ttl.hasPrefix("~") { text += "  ·  \(store.lang.untilTime(ttl.dropFirst()))" }
         return text
     }
 
@@ -195,7 +196,7 @@ struct WidgetView: View {
         VStack(alignment: .leading, spacing: store.compact ? 4 : 5) {
             HStack(spacing: 7) {
                 Circle().fill(llm.state.color).frame(width: 8, height: 8)
-                Text(llm.state.label).foregroundColor(Palette.sub)
+                Text(store.lang.statusLabel(llm.state)).foregroundColor(Palette.sub)
                 Spacer()
                 Text(llm.servers).foregroundColor(Palette.dim).lineLimit(1)
             }
@@ -226,18 +227,18 @@ struct WidgetView: View {
     @ViewBuilder private var buttons: some View {
         switch llm.state {
         case .offline where store.active == .local:
-            Button("Ollama 시작") { store.toggleOllama() }.buttonStyle(Filled(primary: true))
+            Button(t.startOllama) { store.toggleOllama() }.buttonStyle(Filled(primary: true))
         case .offline:
-            Button("연결 설정 열기", action: actions.settings).buttonStyle(Filled(primary: false))
+            Button(t.openConnSettings, action: actions.settings).buttonStyle(Filled(primary: false))
         case .loading:
-            Button("잠시만 기다려 주세요") {}.buttonStyle(Filled(primary: false)).disabled(true).opacity(0.7)
+            Button(t.pleaseWait) {}.buttonStyle(Filled(primary: false)).disabled(true).opacity(0.7)
         case .loaded where llm.canUnload:
             HStack(spacing: 8) {
-                Button("모델 변경") { store.sheet = .models }.buttonStyle(Filled(primary: true))
-                Button("내리기") { store.unloadAll() }.buttonStyle(Filled(primary: false)).frame(width: 92)
+                Button(t.changeModel) { store.sheet = .models }.buttonStyle(Filled(primary: true))
+                Button(t.unload) { store.unloadAll() }.buttonStyle(Filled(primary: false)).frame(width: 96)
             }
         default:
-            Button("모델 선택") { store.sheet = .models }.buttonStyle(Filled(primary: true))
+            Button(t.selectModel) { store.sheet = .models }.buttonStyle(Filled(primary: true))
         }
     }
 
@@ -250,9 +251,9 @@ struct WidgetView: View {
             }
         }
         return HStack(spacing: 8) {
-            Metric(title: "CPU", pct: hw.cpuPct, sub: hw.cpuSub.replacingOccurrences(of: " cores", with: "코어"),
+            Metric(title: "CPU", pct: hw.cpuPct, sub: store.lang.cores(hw.cpuSub),
                    points: points { $0.cpu }, compact: store.compact)
-            Metric(title: "메모리", pct: hw.ramPct, sub: String(format: "%.1f / %.0fGB", gb(hw.ramUsedMb), gb(hw.ramTotalMb)),
+            Metric(title: t.memory, pct: hw.ramPct, sub: String(format: "%.1f / %.0fGB", gb(hw.ramUsedMb), gb(hw.ramTotalMb)),
                    points: points { $0.ram }, compact: store.compact)
             if !hw.gpus.isEmpty {
                 let i = store.gpuIndex % hw.gpus.count
@@ -270,7 +271,7 @@ struct WidgetView: View {
 
     private var footer: some View {
         HStack {
-            Text("v\(appVersion)  ·  위젯 \(Int(store.selfMb.rounded()))MB")
+            Text("v\(appVersion)  ·  \(t.widgetLabel) \(Int(store.selfMb.rounded()))MB")
             Spacer()
             if !node.hw.gpus.isEmpty { Text(node.hw.gpus[store.gpuIndex % node.hw.gpus.count].name).lineLimit(1) }
         }
@@ -282,7 +283,7 @@ struct WidgetView: View {
 private struct DeviceSelectorBar: View {
     let name: String
     let online: Bool
-    let count: Int
+    let countLabel: String
     let action: () -> Void
     @State private var hover = false
 
@@ -292,7 +293,7 @@ private struct DeviceSelectorBar: View {
                 Circle().fill(online ? Palette.good : Palette.dim).frame(width: 7, height: 7)
                 Text(name).font(.system(size: 12.5, weight: .semibold)).foregroundColor(Palette.text).lineLimit(1)
                 Spacer()
-                Text("장비 \(count)대").font(.system(size: 11.5)).foregroundColor(Palette.sub)
+                Text(countLabel).font(.system(size: 11.5)).foregroundColor(Palette.sub)
                 Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold)).foregroundColor(Palette.sub)
             }
             .padding(.horizontal, 14).frame(height: 36)
@@ -310,18 +311,19 @@ private struct DeviceSheet: View {
 
     var body: some View {
         let nodes = store.allNodes
+        let t = store.lang.text
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("장비 선택").font(.system(size: 14, weight: .semibold))
+                Text(t.selectDevice).font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Text("\(nodes.count)대").font(.system(size: 11.5)).foregroundColor(Palette.dim)
-                IconButton(symbol: "xmark", label: "닫기") { store.sheet = .none }
+                Text(store.lang.devicesShortCount(nodes.count)).font(.system(size: 11.5)).foregroundColor(Palette.dim)
+                IconButton(symbol: "xmark", label: t.close) { store.sheet = .none }
             }
             .padding(.leading, 20).padding(.trailing, 14).frame(height: 50)
             ScrollView {
                 VStack(spacing: 2) {
                     ForEach(nodes, id: \.id) { item in
-                        DeviceRow(node: item.node, selected: item.id == store.active) {
+                        DeviceRow(node: item.node, lang: store.lang, selected: item.id == store.active) {
                             store.active = item.id
                             store.gpuIndex = 0
                             store.sheet = .none
@@ -340,16 +342,17 @@ private struct DeviceSheet: View {
 
 private struct DeviceRow: View {
     let node: NodeState
+    let lang: Lang
     let selected: Bool
     let pick: () -> Void
     @State private var hover = false
 
     private var info: String {
-        guard node.online else { return "연결 안 됨" }
+        guard node.online else { return lang.text.disconnected }
         let usage = node.hw.gpus.first?.pct.map { "GPU \($0)%" } ?? "CPU \(node.hw.cpuPct)%"
         switch node.llm.state {
         case .loaded: return "\(node.llm.title ?? "")  ·  \(usage)"
-        default: return "\(node.llm.state.label)  ·  \(usage)"
+        default: return "\(lang.statusLabel(node.llm.state))  ·  \(usage)"
         }
     }
 
@@ -382,21 +385,22 @@ private struct ModelSheet: View {
         let llm = store.node.llm
         let models = llm.installed
         let severalServers = Set(models.map(\.provider)).count > 1
+        let t = store.lang.text
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("모델 선택").font(.system(size: 14, weight: .semibold))
+                Text(t.selectModel).font(.system(size: 14, weight: .semibold))
                 Spacer()
-                Text("\(models.count)개 설치됨").font(.system(size: 11.5)).foregroundColor(Palette.dim)
-                IconButton(symbol: "xmark", label: "닫기") { store.sheet = .none }
+                Text(store.lang.sheetInstalledCount(models.count)).font(.system(size: 11.5)).foregroundColor(Palette.dim)
+                IconButton(symbol: "xmark", label: t.close) { store.sheet = .none }
             }
             .padding(.leading, 20).padding(.trailing, 14).frame(height: 50)
             ScrollView {
                 VStack(spacing: 2) {
                     if models.isEmpty {
-                        Text("바꿀 수 있는 설치 모델이 없습니다").font(.system(size: 12.5)).foregroundColor(Palette.dim).frame(height: 38)
+                        Text(t.noSwitchableModels).font(.system(size: 12.5)).foregroundColor(Palette.dim).frame(height: 38)
                     }
                     ForEach(models) { m in
-                        ModelRow(model: m, loaded: llm.isLoaded(m), showServer: severalServers) { store.pick(m) }
+                        ModelRow(model: m, loaded: llm.isLoaded(m), activeLabel: t.statusLoaded, showServer: severalServers) { store.pick(m) }
                     }
                 }
                 .padding(.horizontal, 10)
@@ -412,6 +416,7 @@ private struct ModelSheet: View {
 private struct ModelRow: View {
     let model: InstalledModel
     let loaded: Bool
+    let activeLabel: String
     let showServer: Bool
     let pick: () -> Void
     @State private var hover = false
@@ -422,7 +427,7 @@ private struct ModelRow: View {
                 Text(model.name).font(.system(size: 12.5, weight: loaded ? .semibold : .regular)).lineLimit(1)
                 Spacer()
                 if loaded {
-                    Text("사용 중").font(.system(size: 11.5))
+                    Text(activeLabel).font(.system(size: 11.5))
                     Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
                 } else {
                     Text(showServer ? "\(model.provider.label)  ·  \(model.sizeText)" : model.sizeText)
@@ -550,6 +555,7 @@ struct SettingsView: View {
     @AppStorage(Key.swapUnload) private var swap = true
     @AppStorage(Key.checkUpdates) private var updates = true
     @AppStorage(Key.theme) private var theme = "auto"
+    @AppStorage(Key.language) private var language = "auto"
     @State private var devices: [Device] = Config.devices()
     @State private var newCode = ""
     @State private var codeError: String?
@@ -557,12 +563,13 @@ struct SettingsView: View {
     @State private var login = LoginItem.isOn
     @State private var loginError: String?
 
+    private var t: LangText { store.lang.text }
+
     var body: some View {
         Form {
-            Section("함께 볼 장비") {
+            Section(t.secDevices) {
                 if devices.isEmpty {
-                    Text("등록된 다른 장비가 없습니다. 다른 장비에서 복사한 연결 코드를 아래에 붙여 넣으세요.")
-                        .font(.caption).foregroundColor(.secondary)
+                    Text(t.noDevicesYet).font(.caption).foregroundColor(.secondary)
                 }
                 ForEach(devices) { d in
                     HStack {
@@ -571,22 +578,22 @@ struct SettingsView: View {
                             Text(d.addr).font(.caption).foregroundColor(.secondary)
                         }
                         Spacer()
-                        Button("삭제") { removeDevice(d) }
+                        Button(t.remove) { removeDevice(d) }
                     }
                 }
                 HStack(spacing: 8) {
-                    TextField("연결 코드", text: $newCode, prompt: Text("nodypulse://…"))
+                    TextField(t.codeLabel, text: $newCode, prompt: Text("nodypulse://…"))
                         .labelsHidden()
                         .onSubmit { addDevice() }
-                    Button("추가") { addDevice() }
+                    Button(t.add) { addDevice() }
                         .disabled(newCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if let codeError {
                     Text(codeError).foregroundColor(Palette.danger).font(.caption)
                 }
             }
-            Section("이 Mac 공유") {
-                Toggle("다른 장비에서 이 Mac을 보고 모델을 바꿀 수 있게 허용", isOn: $share)
+            Section(t.secShareMac) {
+                Toggle(t.chkShareMac, isOn: $share)
                     .onChange(of: share) { on in
                         copyStatus = nil
                         store.syncShare {
@@ -596,10 +603,9 @@ struct SettingsView: View {
                             }
                         }
                     }
-                Text("켜면 연결 코드가 복사됩니다. 그 코드를 다른 장비의 설정에 붙여 넣으세요. 같은 공유기나 Tailscale 안에서만 연결됩니다.")
-                    .font(.caption).foregroundColor(.secondary)
+                Text(t.shareNoteMac).font(.caption).foregroundColor(.secondary)
                 HStack {
-                    Button("연결 코드 복사") {
+                    Button(t.copyCodeBtn) {
                         let res = store.copyConnectionCode()
                         copyStatus = (res.ok, res.message)
                     }
@@ -614,33 +620,39 @@ struct SettingsView: View {
                         .font(.caption)
                 }
             }
-            Section("로컬 LLM 서버") {
+            Section(t.secLlm) {
                 TextField("Ollama", text: $ollama)
                 TextField("LM Studio", text: $lmStudio)
-                SecureField("LM Studio 토큰", text: $lmToken)
+                SecureField(t.lmToken, text: $lmToken)
                 TextField("llama.cpp", text: $llama)
                 TextField("vLLM", text: $vllm)
             }
-            Section("동작") {
-                Picker("화면 모드", selection: $theme) {
-                    Text("macOS 설정에 맞춤").tag("auto")
-                    Text("밝게").tag("light")
-                    Text("어둡게").tag("dark")
+            Section(t.secBehavior) {
+                Picker(t.themeLabel, selection: $theme) {
+                    Text(t.themeAutoMac).tag("auto")
+                    Text(t.themeLight).tag("light")
+                    Text(t.themeDark).tag("dark")
                 }
-                Toggle("모델을 바꿀 때 기존 모델을 먼저 내리기", isOn: $swap)
-                Toggle("새 버전 자동으로 받아 두기", isOn: $updates)
-                Toggle("로그인할 때 함께 실행", isOn: $login)
+                Picker(t.languageLabel, selection: $language) {
+                    Text(t.langAuto).tag("auto")
+                    ForEach(Lang.allCases, id: \.rawValue) { l in
+                        Text(l.nativeName).tag(l.rawValue)
+                    }
+                }
+                .onChange(of: language) { _ in store.syncLanguage() }
+                Toggle(t.chkSwap, isOn: $swap)
+                Toggle(t.chkUpdates, isOn: $updates)
+                Toggle(t.autostartMac, isOn: $login)
                     .onChange(of: login) { on in
                         loginError = LoginItem.set(on)
                         if loginError != nil { login = LoginItem.isOn }
                     }
                 if let loginError { Text(loginError).foregroundColor(Palette.danger).font(.caption) }
             }
-            Text("바꾸면 바로 반영됩니다. 연결 코드를 아는 사람은 이 Mac의 모델을 바꿀 수 있으니 공개하지 마세요.")
-                .font(.caption).foregroundColor(.secondary)
+            Text(t.settingsFooterMac).font(.caption).foregroundColor(.secondary)
         }
         .formStyle(.grouped)
-        .frame(width: 480, height: 680)
+        .frame(width: 480, height: 700)
         .onAppear { devices = Config.devices() }
     }
 
@@ -655,8 +667,8 @@ struct SettingsView: View {
             newCode = ""
             codeError = nil
             store.reloadSettings(force: true)
-        case let .failure(err):
-            codeError = err.localizedDescription
+        case .failure:
+            codeError = t.errBadCode
         }
     }
 

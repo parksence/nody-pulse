@@ -150,7 +150,10 @@ while popup := user32.FindWindowW("#32770", "System Properties"):
 start()
 wait("기본 크기", lambda: size() == (W, H))
 wait("기본 설정 파일 생성", lambda: config.exists() and "ollama_url" in config.read_text("utf-8"))
-time.sleep(9)  # 그래프가 그려질 만큼 기록을 쌓는다.
+time.sleep(4)
+shot("0-en-auto")  # 영어 Windows CI에서 auto가 영어로 뜨는지 확인한다.
+edit_config(language='"ko"')
+time.sleep(5)  # 그래프가 그려질 만큼 기록을 쌓는다.
 shot("1-loaded")
 open_menu()
 shot("2-menu")
@@ -317,8 +320,14 @@ print(f"20초간 CPU 시간: {cpu_ms() - before:.0f} ms", flush=True)
 shot("14-final")
 agent.kill()
 
-# --- 화면 모드 ---
-edit_config(theme='"dark"')
+# --- 화면 모드 및 다국어 ---
+edit_config(language='"ja"')
+time.sleep(2)
+shot("15-ja")
+edit_config(language='"de"')
+time.sleep(2)
+shot("15-de")
+edit_config(language='"ko"', theme='"dark"')
 time.sleep(3)
 shot("15-dark")
 open_menu()
