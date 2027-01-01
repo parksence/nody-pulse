@@ -8,7 +8,7 @@ use nody_pulse_core::model::{LlmSnapshot, LlmState, Provider};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 pub const W: f32 = 720.0;
-pub const H: f32 = 580.0;
+pub const H: f32 = 592.0;
 pub const SIDE: f32 = 184.0;
 const L: f32 = SIDE + 24.0;
 const R: f32 = W - 24.0;

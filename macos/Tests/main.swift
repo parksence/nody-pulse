@@ -3,7 +3,7 @@
 import AppKit
 import SwiftUI
 
-let appVersion = "0.3.0"
+let appVersion = "0.4.0"
 enum LoginItem {
     static var isOn: Bool { false }
     static func set(_ on: Bool) -> String? { nil }
@@ -21,7 +21,11 @@ func check(_ ok: Bool, _ what: String) {
 }
 
 @MainActor func shot(_ store: Store, _ name: String, dark: Bool = false) async {
-    let view = NSHostingView(rootView: WidgetView(store: store))
+    await shot(WidgetView(store: store), name, dark: dark)
+}
+
+@MainActor func shot<V: View>(_ root: V, _ name: String, dark: Bool = false) async {
+    let view = NSHostingView(rootView: root)
     let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
     window.isOpaque = false
     window.backgroundColor = .clear
@@ -184,6 +188,11 @@ func httpStatus(_ url: String, token: String) async -> Int {
     }
     await until("원격 그래프") { store.node.history.count >= 2 }
     await shot(store, "3-remote")
+    for (page, name) in [(SettingsPage.models, "models"), (.general, "general"), (.devices, "devices")] {
+        await shot(SettingsView(store: store, page: page), "settings-\(name)")
+        await shot(SettingsView(store: store, page: page), "settings-\(name)-dark", dark: true)
+    }
+    await shot(SettingsView(store: store, showAddresses: true), "settings-addresses")
     await shot(store, "3-remote-dark", dark: true)
 
     store.sheet = .devices
