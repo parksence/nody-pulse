@@ -191,7 +191,7 @@ pub fn build(i: &Input) -> Scene {
         let (name, icon) = page_name(page, t);
         let on = page == i.page || (page == Page::Models && i.page == Page::Addresses);
         let y = 16.0 + n as f32 * 40.0;
-        s.child(id::NAV + n, name, Look::Nav { icon, on }, rect(10.0, y, SIDE - 10.0, y + 36.0));
+        s.child(id::NAV + n, name, Look::Nav { icon, on }, rect(8.0, y, SIDE - 8.0, y + 36.0));
     }
     let mut title_left = L;
     if i.page == Page::Addresses {
@@ -613,7 +613,7 @@ mod tests {
             }
             for c in &s.children {
                 let spare = match c.look {
-                    Look::Nav { .. } => 46.0,
+                    Look::Nav { .. } => 36.0,
                     Look::Link | Look::Menu => 38.0,
                     Look::Segment(_) => 6.0,
                     Look::Primary | Look::Plain => 12.0,

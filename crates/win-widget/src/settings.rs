@@ -389,8 +389,8 @@ unsafe fn draw_child(c: &Canvas, child: &Child, at: Pointer) {
                 c.round(all, radius, if on { p.accent_soft } else { p.fill_hover });
             }
             let fg = if on { p.accent_text } else { p.text };
-            c.text(&c.fonts.icon, icon, rect(10.0, 0.0, 32.0, h), fg, CENTER);
-            c.text(if on { &c.fonts.strong } else { &c.fonts.body }, &child.text, rect(40.0, 0.0, w - 6.0, h), fg, LEFT);
+            c.text(&c.fonts.icon, icon, rect(8.0, 0.0, 30.0, h), fg, CENTER);
+            c.text(if on { &c.fonts.strong } else { &c.fonts.body }, &child.text, rect(34.0, 0.0, w - 2.0, h), fg, LEFT);
         }
         Look::Toggle(on) => {
             // 다른 컨트롤과 오른쪽 끝이 맞도록 너비를 꽉 채운다.
