@@ -8,7 +8,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REGISTRY = ROOT / "docs/REGRESSIONS.md"
-REQUIRED = [f"REG-{n:03}" for n in range(1, 11)]
+REQUIRED = [f"REG-{n:03}" for n in range(1, 16)]
 TEXT = {".rs", ".swift", ".py", ".sh", ".md", ".toml", ".yml"}
 problems = []
 
@@ -88,6 +88,14 @@ def check_markdown():
                 fail(where, "닫는 `**` 바로 뒤에 한글이 붙음")
 
 
+def check_images():
+    """README가 가리키는 그림이 저장소에 있어야 한다."""
+    for image in re.findall(r'src="([^":]+)"|!\[[^\]]*\]\(([^):]+)\)', read(ROOT / "README.md")):
+        name = image[0] or image[1]
+        if not (ROOT / name).is_file():
+            fail("README.md", f"{name} 그림이 없음")
+
+
 def balanced(source, start):
     """`start`에 있는 여는 괄호부터 짝이 맞는 닫는 괄호까지."""
     depth = 0
@@ -121,7 +129,7 @@ def check_teardown():
 
 
 if __name__ == "__main__":
-    for check in (check_registry, check_forbidden, check_markdown, check_reentrancy, check_teardown):
+    for check in (check_registry, check_forbidden, check_markdown, check_images, check_reentrancy, check_teardown):
         before = len(problems)
         check()
         print("ok  " if len(problems) == before else "FAIL", check.__doc__.splitlines()[0])

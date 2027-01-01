@@ -288,6 +288,30 @@ def saved(key):
     return tomllib.loads(config.read_text("utf-8")).get(key)
 
 
+def contrast(a, b):
+    def lum(c):
+        return sum(k * (v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4)
+                   for k, v in zip((0.2126, 0.7152, 0.0722), (x / 255 for x in c)))
+    a, b = sorted((lum(a), lum(b)), reverse=True)
+    return (a + 0.05) / (b + 0.05)
+
+
+def hint_contrast():
+    """연결 코드 칸에서 바탕과 가장 뚜렷하게 다른 점의 명도 대비. 글자 획의 가장 진한 곳이다."""
+    time.sleep(0.4)
+    colors = ImageGrab.grab(rect(user32.GetDlgItem(dlg, CODE))).convert("RGB").getcolors(1 << 20)
+    back = max(colors)[1]
+    return max(contrast(c, back) for _, c in colors)
+
+
+def has_callout(color):
+    """설정 창의 오른쪽 영역에 파란 안내 상자가 있는지. 왼쪽 메뉴도 같은 색을 쓴다."""
+    time.sleep(0.4)
+    l, t, r, b = rect(dlg)
+    colors = ImageGrab.grab((l + 200, t, r, b)).convert("RGB").getcolors(1 << 20)
+    return any(n > 1000 and c == color for n, c in colors)
+
+
 def title(h):
     buf = ctypes.create_unicode_buffer(128)
     user32.GetWindowTextW(h, buf, 128)
@@ -359,10 +383,20 @@ wait("장비 등록", lambda: saved("devices") == [code_test_pc])
 press(SHARE)
 wait("공유를 켜면 복사 버튼이 나옴", lambda: user32.GetDlgItem(dlg, COPY))
 shot("8-settings-devices", dlg)
+assert has_callout((0xEB, 0xF3, 0xFF)), "복사 안내가 보이지 않는다"
+light = hint_contrast()
 # 설정 창은 주기적으로 깨어나지 않으므로, 밖에서 바꾼 설정이 신호만으로 반영되는지 본다.
 edit_config(language='"de"', theme='"dark"')
 wait("열린 설정 창에 언어 변경 반영", lambda: "Einstellungen" in title(dlg))
 shot("8-settings-devices-de-dark", dlg)
+assert not has_callout((0x17, 0x2B, 0x4D)), "언어를 바꿨는데 예전 언어 안내가 남았다"
+dark = hint_contrast()
+print(f"입력칸 안내 글자 대비: 밝게 {light:.1f}, 어둡게 {dark:.1f}", flush=True)
+assert min(light, dark) >= 4, "입력칸 안내 글자가 흐리다"
+type_in(CODE, "n")
+shot("8-settings-devices-typed", dlg)
+type_in(CODE, "")
+assert hint_contrast() >= 4, "칸을 비웠는데 안내 글자가 돌아오지 않았다"
 edit_config(language='"ko"', theme='"auto"')
 wait("언어 복귀", lambda: "설정" in title(dlg))
 press(SHARE)

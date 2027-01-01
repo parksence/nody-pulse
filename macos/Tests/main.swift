@@ -25,17 +25,61 @@ func check(_ ok: Bool, _ what: String) {
     await shot(WidgetView(store: store), name, dark: dark)
 }
 
+/// 화면에 띄우지 않아도 쓰고 있는 창처럼 그린다. 그러지 않으면 켜진 스위치가 회색으로 나온다.
+final class ActiveWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+    override var isMainWindow: Bool { true }
+}
+
 @MainActor func shot<V: View>(_ root: V, _ name: String, dark: Bool = false) async {
+    let png = await render(host(root, dark: dark))
+    try! png.write(to: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("\(name).png"))
+}
+
+@MainActor func render(_ window: NSWindow) async -> Data {
+    let view = window.contentView!
+    try? await Task.sleep(for: .milliseconds(150))
+    let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+    view.cacheDisplay(in: view.bounds, to: rep)
+    return rep.representation(using: .png, properties: [:])!
+}
+
+@MainActor func host<V: View>(_ root: V, dark: Bool = false) -> NSWindow {
     let view = NSHostingView(rootView: root)
-    let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
+    let window = ActiveWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize), styleMask: .borderless, backing: .buffered, defer: false)
     window.isOpaque = false
     window.backgroundColor = .clear
     window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
     window.contentView = view
-    try? await Task.sleep(for: .milliseconds(150))
-    let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
-    view.cacheDisplay(in: view.bounds, to: rep)
-    try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[1]).appendingPathComponent("\(name).png"))
+    return window
+}
+
+/// 복사 안내는 공유가 켜져 있는 동안만, 그때 쓰던 언어로만 보인다.
+@MainActor func testCopyNotice(_ store: Store, _ domain: inout [String: Any]) async {
+    func set(_ key: String, _ value: Any) {
+        domain[key] = value
+        UserDefaults.standard.setVolatileDomain(domain, forName: UserDefaults.argumentDomain)
+    }
+    let plain = SettingsView(store: store, page: .devices)
+    let noted = SettingsView(store: store, page: .devices, copyStatus: (true, store.lang.text.copiedLanShort))
+    check(store.isSharing, "공유가 켜진 채로 안내 확인")
+    await shot(noted, "settings-devices-copied")
+    let window = host(noted)
+    let (shown, without) = (await render(window), await render(host(plain)))
+    check(shown != without, "공유 중에는 복사 안내가 보임")
+
+    let language = domain[Key.language]!
+    set(Key.language, "de")
+    store.syncLanguage()
+    let (switched, german) = (await render(window), await render(host(plain)))
+    check(switched == german, "언어를 바꾸면 예전 언어 안내가 사라짐(REG-013)")
+    set(Key.language, language)
+    store.syncLanguage()
+
+    set(Key.share, false)
+    let (off, offPlain) = (await render(host(noted)), await render(host(plain)))
+    check(off == offPlain, "공유가 꺼져 있으면 복사 안내를 숨김(REG-014)")
+    set(Key.share, true)
 }
 
 func testDeviceCodes() {
@@ -221,7 +265,7 @@ func mockGets() async -> [String: Int] {
         await shot(SettingsView(store: store, page: page), "settings-\(name)-dark", dark: true)
     }
     await shot(SettingsView(store: store, showAddresses: true), "settings-addresses")
-    await shot(SettingsView(store: store, page: .devices, copyStatus: (true, store.lang.text.copiedLanShort)), "settings-devices-copied")
+    await testCopyNotice(store, &domain)
     await shot(store, "3-remote-dark", dark: true)
 
     store.sheet = .devices

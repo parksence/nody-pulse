@@ -13,7 +13,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 
 pub const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
@@ -137,6 +138,14 @@ fn ui_fonts(lang: Lang) -> &'static [&'static str] {
     }
 }
 
+/// 띄어 쓰는 언어는 낱말째로 줄을 바꾸고, 한 낱말이 칸보다 길 때만 나눈다.
+fn wrapping(lang: Lang) -> DWRITE_WORD_WRAPPING {
+    match lang {
+        Lang::Ja | Lang::ZhCn | Lang::ZhTw => DWRITE_WORD_WRAPPING_WRAP,
+        Lang::Ko | Lang::En | Lang::Es | Lang::De | Lang::Fr => DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+    }
+}
+
 pub struct Fonts {
     dw: IDWriteFactory,
     /// 고른 화면 글꼴 이름. GDI로 그리는 입력칸도 같은 글꼴을 쓴다.
@@ -188,7 +197,7 @@ impl Fonts {
             notice: {
                 let fmt = make(ui, NOTICE_SIZE, normal)?;
                 unsafe {
-                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                    fmt.SetWordWrapping(wrapping(lang))?;
                     fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, NOTICE_LINE, NOTICE_LINE * 0.78)?;
                 }
                 fmt
@@ -207,6 +216,27 @@ impl Fonts {
             }
         });
         (m.widthIncludingTrailingWhitespace, m.height)
+    }
+
+    /// `width` 안에 그렸을 때 줄마다 담기는 글자
+    #[cfg(test)]
+    pub fn lines(&self, font: &IDWriteTextFormat, s: &str, width: f32) -> Vec<String> {
+        use windows::Win32::Graphics::DirectWrite::DWRITE_LINE_METRICS;
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let (mut lines, mut count) = ([DWRITE_LINE_METRICS::default(); 32], 0);
+        unsafe {
+            let layout = self.dw.CreateTextLayout(&wide, font, width, 1000.0).unwrap();
+            layout.GetLineMetrics(Some(&mut lines), &mut count).unwrap();
+        }
+        let mut at = 0;
+        lines[..count as usize]
+            .iter()
+            .map(|l| {
+                let from = at;
+                at += l.length as usize;
+                String::from_utf16_lossy(&wide[from..at])
+            })
+            .collect()
     }
 
     /// 한 줄로 그렸을 때의 너비

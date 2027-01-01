@@ -85,3 +85,41 @@
 - 수정 (Fix): 개인 정보를 지우고, 조사가 붙는 자리에는 굵은 글씨를 쓰지 않음
 - 자동 검사 (Guard): `scripts/check_regressions.py` → `check_forbidden`
 - 자동 검사 (Guard): `scripts/check_regressions.py` → `check_markdown`
+
+## REG-011 한국어 설명이 낱말 중간에서 줄이 바뀜
+
+- 증상: "넣으세요."가 "넣으세"와 "요."로 나뉘어 마지막 줄에 한 글자만 남음
+- 원인 (Root Cause): DirectWrite의 기본 줄바꿈(`WRAP`)은 한글을 음절마다 끊을 수 있다고 봄
+- 수정 (Fix): 띄어 쓰는 언어의 안내 문구는 낱말째로 줄을 바꾸고, 한 낱말이 칸보다 길 때만 나눔
+- 자동 검사 (Guard): `crates/win-widget/src/settings_scene.rs` → `notes_wrap_between_words`
+
+## REG-012 어두운 모드에서 입력칸 안내 글자가 보이지 않음
+
+- 증상: 연결 코드 칸의 "연결 코드 붙여 넣기"가 어두운 바탕에 묻힘
+- 원인 (Root Cause): `EM_SETCUEBANNER`는 화면 모드와 상관없이 시스템 회색으로 글자를 그림
+- 수정 (Fix): 칸이 비어 있으면 `WM_PAINT` 뒤에 `Palette`의 `dim` 색으로 다시 그림
+- 자동 검사 (Guard): `scripts/smoke_windows.py` → `입력칸 안내 글자가 흐리다`
+- 자동 검사 (Guard): `crates/win-widget/src/draw.rs` → `dim on fill`
+
+## REG-013 언어를 바꿔도 예전 언어 안내가 남음
+
+- 증상: 독일어로 바꾼 설정 창에 한국어 복사 안내가 그대로 보임
+- 원인 (Root Cause): 안내와 오류를 이미 번역된 글자로 들고 있는데 언어를 바꿀 때 지우지 않음
+- 수정 (Fix): 언어가 바뀌면 띄워 둔 안내와 오류를 지움
+- 자동 검사 (Guard): `crates/win-widget/src/settings.rs` → `language_change_clears_old_messages`
+- 자동 검사 (Guard): `scripts/smoke_windows.py` → `언어를 바꿨는데 예전 언어 안내가 남았다`
+- 자동 검사 (Guard): `macos/Tests/main.swift` → `언어를 바꾸면 예전 언어 안내가 사라짐(REG-013)`
+
+## REG-014 공유가 꺼져 있는데 복사했다는 안내가 보임
+
+- 증상: macOS 설정에서 공유 스위치는 꺼져 있는데 "연결 코드를 복사했습니다"가 나옴
+- 원인 (Root Cause): 안내를 공유 상태와 따로 그림. 에이전트가 없으면 공유 시험을 조용히 건너뛰어 드러나지 않음
+- 수정 (Fix): 공유가 켜져 있을 때만 안내를 그리고, 에이전트가 없으면 시험을 실패로 끝냄
+- 자동 검사 (Guard): `macos/Tests/main.swift` → `공유가 꺼져 있으면 복사 안내를 숨김(REG-014)`
+
+## REG-015 README의 그림이 깨짐
+
+- 증상: README가 가리키는 설정 창 그림이 저장소에 없어 빈칸으로 보임
+- 원인 (Root Cause): 그림을 추가하지 않고 문서만 고침
+- 수정 (Fix): 그림을 넣고, 문서가 가리키는 파일이 있는지 확인함
+- 자동 검사 (Guard): `scripts/check_regressions.py` → `check_images`

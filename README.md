@@ -11,7 +11,7 @@ WebView(Chromium) 없이 Windows와 macOS의 네이티브 API로만 그립니다
 
 <img src="docs/windows-settings.png" width="600" alt="Windows 설정 창">
 
-CI의 Windows 환경(GPU 없음)에서 잰 값은 실행 파일 약 1.4MB, 전용 메모리(Private) 약 13MB, 띄워 둔 채 20초 동안 CPU 31ms입니다.
+CI의 Windows 환경(GPU 없음)에서 잰 값은 실행 파일 약 1.4MB, 전용 메모리(Private) 약 13MB, 띄워 둔 채 20초 동안 CPU 31~47ms입니다.
 제작 과정은 [블로그 글](https://blog.hjparkk.com/posts/nody-pulse-native-local-llm-monitor-widget/)에 정리했습니다.
 
 ## 기능

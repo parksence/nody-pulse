@@ -13,7 +13,7 @@ use nody_pulse_agent::share::Reach;
 use nody_pulse_core::config::AppConfig;
 use nody_pulse_core::device::Device;
 use nody_pulse_core::i18n::{Lang, Text};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -25,11 +25,12 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor, SetTextColor, HBRUSH, HDC,
-    HFONT, HGDIOBJ, PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, InvalidateRect, ReleaseDC,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, HBRUSH, HDC, HFONT, HGDIOBJ,
+    PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_GETRECT, EM_SETCUEBANNER, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -60,6 +61,10 @@ struct Window {
 
 thread_local! {
     static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+    /// 연결 코드 칸이 원래 쓰던 처리 함수
+    static EDIT_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+    /// 입력기가 글자를 만드는 중인지. 그동안에는 안내 글자를 덧그리지 않는다.
+    static COMPOSING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// 상태를 잠깐 빌린다. 메시지를 다시 부르는 Win32 호출은 이 밖에서 한다.
@@ -188,14 +193,17 @@ impl Window {
     }
 }
 
+/// 언어가 바뀌면 예전 언어로 적힌 안내와 오류를 지운다.
+fn switch_language(now: &mut Lang, next: Lang, message: &mut Option<(String, String)>, error: &mut Option<(usize, String)>) {
+    if *now != next {
+        (*now, *message, *error) = (next, None, None);
+    }
+}
+
 /// 언어, 화면 모드, 배율에 딸린 글꼴과 색을 다시 만든다.
 unsafe fn restyle() {
     let Some((hwnd, old, font, dark, title, edits)) = with(|d| {
-        let lang = d.shared.lang();
-        if d.lang != lang {
-            // 이미 띄운 안내와 오류는 예전 언어로 적혀 있다.
-            (d.lang, d.message, d.error) = (lang, None, None);
-        }
+        switch_language(&mut d.lang, d.shared.lang(), &mut d.message, &mut d.error);
         d.dark = is_dark(&d.shared.config());
         if let Ok(fonts) = Fonts::new(d.lang) {
             d.fonts = fonts;
@@ -292,10 +300,16 @@ unsafe fn rebuild() {
                     continue;
                 };
                 SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(0));
+                if c.id == id::CODE {
+                    EDIT_PROC.set(std::mem::transmute::<isize, WNDPROC>(GetWindowLongPtrW(child, GWLP_WNDPROC)));
+                    COMPOSING.set(false);
+                    SetWindowLongPtrW(child, GWLP_WNDPROC, code_proc as *const () as isize);
+                }
                 child
             }
         };
         if c.id == id::CODE {
+            // 화면 낭독기가 읽는 안내. 보이는 글자는 `draw_hint`가 그린다.
             let hint = HSTRING::from(hint);
             SendMessageW(child, EM_SETCUEBANNER, WPARAM(1), LPARAM(hint.as_ptr() as isize));
         }
@@ -446,6 +460,49 @@ unsafe fn draw_child(c: &Canvas, child: &Child, at: Pointer) {
     }
     if at.focus {
         c.outline(rect(1.0, 1.0, w - 1.0, h - 1.0), radius, p.accent_text, 2.0);
+    }
+}
+
+/// 연결 코드 칸. 시스템이 그리는 안내 글자는 어두운 바탕에서 거의 보이지 않아 색만 바꿔 다시 그린다.
+unsafe extern "system" fn code_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_IME_STARTCOMPOSITION => COMPOSING.set(true),
+        WM_IME_ENDCOMPOSITION => {
+            COMPOSING.set(false);
+            let _ = InvalidateRect(hwnd, None, true);
+        }
+        _ => {}
+    }
+    let result = CallWindowProcW(EDIT_PROC.get(), hwnd, msg, wparam, lparam);
+    if msg == WM_PAINT && !COMPOSING.get() && GetWindowTextLengthW(hwnd) == 0 {
+        draw_hint(hwnd);
+    }
+    result
+}
+
+unsafe fn draw_hint(hwnd: HWND) {
+    let Some((font, brush, dim, hint)) =
+        with(|d| (d.font, d.field_brush, colorref(d.palette().dim), d.lang.text().code_placeholder))
+    else {
+        return;
+    };
+    let mut hint: Vec<u16> = hint.encode_utf16().collect();
+    let (mut all, mut line) = (RECT::default(), RECT::default());
+    let _ = GetClientRect(hwnd, &mut all);
+    SendMessageW(hwnd, EM_GETRECT, WPARAM(0), LPARAM(&mut line as *mut _ as isize));
+    line.bottom = all.bottom;
+    // 깜빡이는 커서 위에 그리면 자국이 남는다.
+    let caret = HideCaret(hwnd).is_ok();
+    let hdc = GetDC(hwnd);
+    let old = SelectObject(hdc, HGDIOBJ(font.0));
+    FillRect(hdc, &all, brush);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, dim);
+    DrawTextW(hdc, &mut hint, &mut line, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(hdc, old);
+    ReleaseDC(hwnd, hdc);
+    if caret {
+        let _ = ShowCaret(hwnd);
     }
 }
 
@@ -708,6 +765,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     commit_field(id);
                     rebuild();
                 }
+                // 첫 글자를 넣거나 마지막 글자를 지우면 안내 글자까지 새로 그린다.
+                id::CODE if code == EN_CHANGE => {
+                    let _ = InvalidateRect(HWND(lparam.0 as *mut _), None, true);
+                }
                 _ if is_field || id == id::CODE => {}
                 // 빠르게 두 번 누르면 두 번째는 더블클릭으로 온다.
                 _ if code == BN_CLICKED || code == BN_DOUBLECLICKED => act(hwnd, id),
@@ -812,6 +873,17 @@ mod tests {
             *scene::field_mut(&mut cfg, n) = n.to_string();
             assert_eq!(scene::field(&cfg, n), &n.to_string());
         }
+    }
+
+    /// REG-013: 언어를 바꾸면 예전 언어로 띄운 안내와 오류가 남지 않아야 한다.
+    #[test]
+    fn language_change_clears_old_messages() {
+        let said = || (Some(("제목".to_string(), "본문".to_string())), Some((id::CODE, "오류".to_string())));
+        let (mut lang, (mut message, mut error)) = (Lang::Ko, said());
+        switch_language(&mut lang, Lang::Ko, &mut message, &mut error);
+        assert_eq!((lang, (message.clone(), error.clone())), (Lang::Ko, said()), "언어가 그대로면 남겨 둔다");
+        switch_language(&mut lang, Lang::De, &mut message, &mut error);
+        assert_eq!((lang, message, error), (Lang::De, None, None));
     }
 
     #[test]

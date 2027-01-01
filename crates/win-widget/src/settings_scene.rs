@@ -627,4 +627,28 @@ mod tests {
         bad.dedup();
         assert!(bad.is_empty(), "잘린 글자:\n{}", bad.join("\n"));
     }
+
+    /// REG-011: 띄어 쓰는 언어에서 낱말 중간을 끊어 "요."만 다음 줄에 남기지 않아야 한다.
+    #[test]
+    fn notes_wrap_between_words() {
+        let mut bad = Vec::new();
+        every_scene(|name, _, _, f, s| {
+            if ["Ja", "ZhCn", "ZhTw"].iter().any(|l| name.starts_with(l)) {
+                return;
+            }
+            for a in &s.art {
+                let Art::Text(Face::Note, text, r, ..) = a else { continue };
+                let lines = f.lines(&f.notice, text, r.right - r.left);
+                let split = |w: &[String]| {
+                    let (end, start) = (w[0].chars().next_back(), w[1].chars().next());
+                    end.is_some_and(char::is_alphanumeric) && start.is_some_and(char::is_alphanumeric)
+                };
+                if lines.windows(2).any(split) {
+                    bad.push(format!("{name}: {lines:?}"));
+                }
+            }
+        });
+        bad.dedup();
+        assert!(bad.is_empty(), "낱말 중간에서 바뀐 줄:\n{}", bad.join("\n"));
+    }
 }
