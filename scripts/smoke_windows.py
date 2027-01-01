@@ -129,6 +129,11 @@ def finish():
     print("ok: 정상 종료", flush=True)
 
 
+# CI 가상 머신이 띄워 둔 시스템 안내 창이 반투명한 위젯 뒤로 비치지 않게 닫는다.
+while popup := user32.FindWindowW("#32770", "System Properties"):
+    user32.SendMessageW(popup, 0x0010, 0, 0)
+    time.sleep(0.2)
+
 # --- 모델 목록, 스크롤, 교체 ---
 start()
 wait("기본 크기", lambda: size() == (W, H))
