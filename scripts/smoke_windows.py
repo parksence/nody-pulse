@@ -35,8 +35,10 @@ user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 WM_SETTEXT, WM_COMMAND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_EXITSIZEMOVE = 0x0C, 0x111, 0x201, 0x20A, 0x232
 TOGGLE_VIS, AUTOSTART, SETTINGS, CHECK_UPDATE, QUIT = 2001, 2008, 2009, 2011, 2099
 IDYES, IDNO = 6, 7
-W, H, TABS, BANNER = 360, 352, 44, 52
-MINI = (288, 184)
+W, H, TABS, BANNER = 360, 226, 44, 52
+MINI = (288, 128)
+SHEET = 44 + 8 + 50 + 10  # 머리말, 여백, 목록 제목, 아래 여백
+FOOT = 42  # 내리기 버튼 줄
 
 bin_dir, out = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
@@ -106,18 +108,23 @@ def shot(name, h=None):
     ImageGrab.grab(rect(h)).save(out / f"{name}.png")
 
 
-def open_menu(top=48):
-    click(100, top + 116)
+def open_menu(pause=0.25):
+    """맨 아래 모델 줄을 누른다."""
+    click(100, size()[1] - 34, pause)
 
 
-def row(i, rows=5):
-    """시트는 창 아래쪽에 붙으므로 위치도 아래에서부터 잰다."""
-    return 100, size()[1] - 10 - 40 * rows + 40 * i + 19
+def sheet_height(rows=5, foot=True):
+    return SHEET + 40 * rows + (FOOT if foot else 0)
+
+
+def row(i, rows=5, foot=True, base=H):
+    """목록은 창 아래쪽에 붙고, 창은 목록 높이만큼 늘어난다."""
+    return 100, max(sheet_height(rows, foot), base) - 10 - (FOOT if foot else 0) - 40 * rows + 40 * i + 19
 
 
 def header_button(i):
     """오른쪽부터 숨기기, 항상 위, 간단히 보기, 설정."""
-    click(size()[0] - 25 - 32 * i, 24)
+    click(size()[0] - 25 - 32 * i, 22)
 
 
 def edit_config(**values):
@@ -156,12 +163,19 @@ edit_config(language='"ko"')
 time.sleep(5)  # 그래프가 그려질 만큼 기록을 쌓는다.
 shot("1-loaded")
 open_menu()
+wait("목록만큼 창이 늘어남", lambda: size() == (W, sheet_height()))
 shot("2-menu")
 wheel_down(20)
 shot("3-menu-scrolled")
 click(*row(2))  # 8개 중 끝의 5개가 보이므로 셋째 줄은 phi4:14b
 wait("스크롤한 목록에서 교체", lambda: ollama.calls == [["unload", "qwen2.5-coder:14b"], ["load", "phi4:14b"]])
+wait("목록을 닫으면 원래 크기", lambda: size() == (W, H))
 time.sleep(1)
+
+# --- 메모리 정리: 메모리 칸 오른쪽 위 버튼 ---
+click(213, 62)
+time.sleep(2.5)
+shot("3-memory-cleaned")
 
 # --- 실패 이유 안내 ---
 open_menu()
@@ -172,8 +186,8 @@ shot("4-load-failed")
 # --- 로드가 6초 걸리는 동안에도 다른 일이 멈추지 않는지: 설정 파일을 고쳐 배율을 바꾼다 ---
 # 화면을 다시 그릴 틈 없이 입력이 몰려도 스크롤한 뒤의 목록에서 골라야 한다.
 time.sleep(1)
-target = row(4)
-click(100, 164, pause=0)
+target = row(4, foot=False)  # 앞의 실패로 올라간 모델이 없어 내리기 줄이 없다.
+open_menu(pause=0)
 wheel_down(20, pause=0)
 click(*target)
 wait("연달아 입력해도 스크롤한 모델 요청", lambda: ["load", "slow:8b"] in ollama.calls)
@@ -236,45 +250,99 @@ wait("설정 창", lambda: user32.FindWindowW("NodyPulseSettings", None))
 dlg = user32.FindWindowW("NodyPulseSettings", None)
 time.sleep(0.5)
 
-ID_CODE, ID_ADD = 150, 310
+NAV, BACK, SWAP, ADDRESSES, THEME, SIZE, ALERTS, TEMP_UP = 10, 20, 30, 31, 40, 50, 70, 72
+SHARE, COPY, OLLAMA_FIELD, CODE, ADD, REMOVE = 80, 81, 100, 150, 310, 400
 code_test_pc = f"nodypulse://{mocks.AGENT_TOKEN}@127.0.0.1:39434/Test%20PC"
 code_gpu = f"nodypulse://{mocks.AGENT_TOKEN}@127.0.0.1:29434/GPU%20Server"
 code_offline = f"nodypulse://{mocks.AGENT_TOKEN}@127.0.0.1:29439/Offline%20Mac"
 
-user32.SendMessageW(user32.GetDlgItem(dlg, ID_CODE), WM_SETTEXT, 0, ctypes.c_wchar_p("127.0.0.1:39434"))
-shot("8-settings", dlg)
-command(1, dlg)
-wait("잘못된 연결 코드 안내", lambda: user32.FindWindowW("#32770", "설정을 확인해 주세요"))
-command(2, user32.FindWindowW("#32770", "설정을 확인해 주세요"))
-time.sleep(0.3)
-user32.SendMessageW(user32.GetDlgItem(dlg, ID_CODE), WM_SETTEXT, 0, ctypes.c_wchar_p(code_test_pc))
-command(ID_ADD, dlg)
-time.sleep(0.3)
-command(1, dlg)
+
+def saved(key):
+    return tomllib.loads(config.read_text("utf-8")).get(key)
+
+
+def press(cid):
+    """버튼이 나타나기를 기다렸다가 실제 클릭과 같은 신호(BM_CLICK)를 보낸다."""
+    wait(f"설정 버튼 {cid}", lambda: user32.GetDlgItem(dlg, cid))
+    user32.PostMessageW(user32.GetDlgItem(dlg, cid), 0x00F5, 0, 0)
+    time.sleep(0.3)
+
+
+def type_in(cid, text):
+    user32.SendMessageW(user32.GetDlgItem(dlg, cid), WM_SETTEXT, 0, ctypes.c_wchar_p(text))
+
+
+shot("8-settings-models", dlg)
+press(SWAP)
+wait("스위치가 바로 저장됨", lambda: saved("auto_swap_unload") is False)
+press(SWAP)
+press(ADDRESSES)
+type_in(OLLAMA_FIELD, "localhost:11434")
+user32.SendMessageW(dlg, WM_COMMAND, 0x0200 << 16 | OLLAMA_FIELD, None)  # 입력칸을 벗어남
+shot("8-settings-addresses", dlg)
+assert saved("ollama_url") == "http://127.0.0.1:11434", "잘못된 주소를 저장했다"
+type_in(OLLAMA_FIELD, "http://127.0.0.1:11434/")
+press(BACK)
+press(NAV + 1)
+press(SIZE + 3)
+wait("크기 150%가 바로 반영됨", lambda: size() == (W * 1.5, H * 1.5))
+shot("8-settings-general", dlg)
+press(SIZE)
+wait("크기 자동", lambda: size() == (W, H))
+press(THEME + 2)
+time.sleep(0.5)
+shot("8-settings-general-dark", dlg)
+press(THEME)
+press(NAV + 2)
+press(TEMP_UP)
+wait("알림 기준 변경", lambda: saved("gpu_temp_alert_c") == 90)
+shot("8-settings-alerts", dlg)
+press(ALERTS)
+wait("알림 끄기", lambda: saved("alerts") is False and not user32.GetDlgItem(dlg, TEMP_UP))
+press(ALERTS)
+
+press(NAV + 3)
+type_in(CODE, "127.0.0.1:39434")
+press(ADD)
+assert not saved("devices"), "잘못된 연결 코드를 저장했다"
+shot("8-settings-devices-error", dlg)
+type_in(CODE, code_test_pc)
+press(ADD)
+wait("장비 등록", lambda: saved("devices") == [code_test_pc])
+press(SHARE)
+wait("공유를 켜면 복사 버튼이 나옴", lambda: user32.GetDlgItem(dlg, COPY))
+shot("8-settings-devices", dlg)
+press(SHARE)
+press(REMOVE)
+wait("장비 삭제", lambda: saved("devices") == [])
+wait("탭 사라짐", lambda: size() == (W, H))
+type_in(CODE, code_test_pc)
+press(ADD)
+command(2, dlg)
+wait("설정 창 닫기", lambda: not user32.FindWindowW("NodyPulseSettings", None))
+assert saved("ui_scale") == 0 and saved("auto_swap_unload") is True
 wait("원격 탭 표시", lambda: size() == (W, H + TABS))
-saved = tomllib.loads(config.read_text("utf-8"))
-assert saved["devices"] == [code_test_pc] and saved["ui_scale"] == 0, saved
-click(265, 66)
+click(265, 62)
 time.sleep(3)
 shot("9-remote-agent")
-open_menu(48 + TABS)
-click(*row(1))
+open_menu()
+click(*row(1, foot=False))
 wait("원격 장비의 모델 로드", lambda: agent_ollama.calls == [["load", "deepseek-r1:8b"]])
 
 # --- 장비 4대(목록 시트 전환), GPU 두 개, VRAM 부족 확인 ---
 edit_config(devices=f'["{code_test_pc}", "{code_gpu}", "{code_offline}"]')
 time.sleep(4)
-click(180, 48 + 18)  # 4대 이상이면 탭 대신 장비 선택 막대가 뜬다.
+click(180, 44 + 18)  # 4대 이상이면 탭 대신 장비 선택 막대가 뜬다.
 shot("10-device-sheet")
-click(*row(2, rows=4))  # 0: 이 PC, 1: Test PC, 2: GPU Server, 3: Offline Mac
+click(*row(2, rows=4, foot=False))  # 0: 이 PC, 1: Test PC, 2: GPU Server, 3: Offline Mac
 time.sleep(8)
 shot("11-multi-gpu")
-click(300, 48 + TABS + 150 + 8 + 50)
+click(300, 44 + TABS + 50)
 shot("12-second-gpu")
 WARN = "VRAM이 부족할 수 있습니다"
 for answer, expected in ((IDNO, []), (IDYES, [["/llm/load", "qwen3:32b"]])):
-    open_menu(48 + TABS)
-    click(*row(1, rows=2))
+    open_menu()
+    click(*row(1, rows=2, base=H + TABS))
     wait("VRAM 부족 경고", lambda: user32.FindWindowW("#32770", WARN))
     if answer == IDNO:
         shot("13-vram-warning", user32.FindWindowW("#32770", WARN))
@@ -334,7 +402,7 @@ time.sleep(3)
 shot("15-dark")
 open_menu()
 shot("16-dark-menu")
-click(100, 60)  # 시트 바깥
+click(100, 48)  # 시트 바깥
 edit_config(theme='"light"')
 
 # --- 업데이트: 깨진 파일은 거절하고, 온전한 파일은 받아서 다시 시작하면 바뀐다 ---
@@ -350,7 +418,7 @@ wait("업데이트 안내", lambda: size() == (W, H + BANNER))
 assert pending.read_bytes() == new_exe
 shot("17-update-ready")
 first = proc
-click(W - 50, 48 + 22)
+click(W - 50, 44 + 22)
 first.wait(10)
 assert first.returncode == 0, f"비정상 종료 코드 {first.returncode:#x}"
 proc = None

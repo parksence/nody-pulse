@@ -4,7 +4,8 @@ use nody_pulse_core::icon;
 use nody_pulse_core::model::LlmState;
 use std::mem::size_of;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND};
 use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -12,11 +13,16 @@ use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD,
     RRF_RT_REG_SZ,
 };
+use windows::Win32::System::ProcessStatus::{EmptyWorkingSet, EnumProcesses};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconFromResourceEx, HICON, LR_DEFAULTCOLOR, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, CreateIconFromResourceEx, HICON, LR_DEFAULTCOLOR, SW_SHOWNORMAL};
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_NAME: PCWSTR = w!("NodyPulse");
@@ -79,6 +85,50 @@ pub fn copy_text(owner: HWND, text: &str) -> windows::core::Result<()> {
         let _ = CloseClipboard();
         result
     }
+}
+
+/// 모델 파일을 메모리에 펼쳐 두는 프로그램. 비우면 다음 답변이 느려지므로 건드리지 않는다.
+fn runs_models(exe: &str) -> bool {
+    let name = exe.rsplit('\\').next().unwrap_or(exe).to_lowercase();
+    ["ollama", "llama", "lm studio", "lms", "vllm", "python"].iter().any(|k| name.starts_with(k))
+}
+
+fn available_mb() -> u64 {
+    let mut mem = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    match unsafe { GlobalMemoryStatusEx(&mut mem) } {
+        Ok(()) => mem.ullAvailPhys / 1_048_576,
+        Err(_) => 0,
+    }
+}
+
+/// 권한이 닿는 프로그램들의 쉬고 있는 메모리를 비우고, 늘어난 여유 메모리(MB)를 돌려준다.
+/// 프로그램을 끄거나 데이터를 지우지 않는다. 지금 쓰는 창과 LLM 서버는 건너뛴다.
+pub fn trim_memory() -> u64 {
+    let before = available_mb();
+    let mut ids = vec![0u32; 4096];
+    let mut bytes = 0u32;
+    let mut front = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut front));
+        if EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut bytes).is_err() {
+            return 0;
+        }
+        ids.truncate(bytes as usize / 4);
+        for id in ids.into_iter().filter(|id| *id != 0 && (*id != front || *id == std::process::id())) {
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, id) else { continue };
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            // 이름을 알 수 없으면 LLM 서버일 수도 있으니 건너뛴다.
+            if QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok()
+                && !runs_models(&String::from_utf16_lossy(&buf[..len as usize]))
+            {
+                let _ = EmptyWorkingSet(process);
+            }
+            let _ = CloseHandle(process);
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    available_mb().saturating_sub(before)
 }
 
 pub fn open(target: &str) {
@@ -205,6 +255,14 @@ fn copy_wide(buf: &mut [u16], text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_model_servers_alone() {
+        for exe in [r"C:\Apps\Ollama\ollama.exe", r"C:\x\\LM Studio.exe", "llama-server.exe", r"D:\venv\python.exe"] {
+            assert!(runs_models(exe), "{exe}");
+        }
+        assert!(!runs_models(r"C:\Ollama\\chrome.exe"));
+    }
 
     #[test]
     fn builds_tray_icon_from_pixels() {

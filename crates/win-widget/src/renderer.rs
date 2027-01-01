@@ -1,32 +1,19 @@
 //! Direct2D로 위젯을 그린다. 좌표는 배율 1 기준이고 실제 픽셀 변환은 렌더 타깃의 DPI에 맡긴다.
 
+use crate::draw::*;
 use crate::state::{device_id, ActiveNode, Node, Snapshots, Update};
 use nody_pulse_core::i18n::{Lang, Text};
 use nody_pulse_core::model::{InstalledModel, LlmState, NodeSnapshot};
-use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
-};
-use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-
-const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
-const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
-const RIGHT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitAction {
@@ -44,6 +31,7 @@ pub enum HitAction {
     PickModel(InstalledModel),
     NextGpu,
     UnloadModel,
+    CleanMemory,
     ToggleOllama,
     /// 눌러도 아무 일이 없는 자리. 뒤에 깔린 영역이 눌리지 않게 막는다.
     Nothing,
@@ -106,152 +94,30 @@ pub const SHEET_ROWS: usize = 5;
 /// 이 수까지는 탭으로 나란히 두고, 넘으면 목록에서 고르게 한다.
 const MAX_TABS: usize = 3;
 const PAD: f32 = 12.0;
-const HEADER_H: f32 = 48.0;
+const HEADER_H: f32 = 44.0;
 const BANNER_H: f32 = 52.0;
 const TABS_H: f32 = 44.0;
-const LLM_H: f32 = 150.0;
-const METRIC_H: f32 = 112.0;
-const FOOTER_H: f32 = 34.0;
+const METRIC_H: f32 = 118.0;
+const MODEL_H: f32 = 44.0;
 const GAP: f32 = 8.0;
-const COMPACT_LLM_H: f32 = 62.0;
 const COMPACT_METRIC_H: f32 = 54.0;
+const COMPACT_MODEL_H: f32 = 30.0;
 
-/// 배율 1 기준 창 크기.
-pub fn window_size(compact: bool, has_remote: bool, has_banner: bool) -> (f32, f32) {
-    let extra = if has_remote { TABS_H } else { 0.0 } + if has_banner { BANNER_H } else { 0.0 };
-    if compact {
-        (288.0, HEADER_H + COMPACT_LLM_H + GAP + COMPACT_METRIC_H + PAD + extra)
-    } else {
-        (360.0, HEADER_H + LLM_H + GAP + METRIC_H + FOOTER_H + extra)
+/// 배율 1 기준 창 크기. 목록을 펼친 동안에만 아래로 늘어난다.
+pub fn window_size(flags: &UiFlags, snaps: &Snapshots) -> (f32, f32) {
+    let extra = if snaps.remotes.is_empty() { 0.0 } else { TABS_H } + if snaps.update == Update::None { 0.0 } else { BANNER_H };
+    if flags.compact {
+        return (288.0, HEADER_H + COMPACT_METRIC_H + COMPACT_MODEL_H + extra);
     }
-}
-
-/// 화면 모드별 색 (0xRRGGBB).
-struct Palette {
-    bg: u32,
-    card: u32,
-    text: u32,
-    sub: u32,
-    dim: u32,
-    track: u32,
-    thumb: u32,
-    fill: u32,
-    fill_hover: u32,
-    accent: u32,
-    accent_hover: u32,
-    accent_soft: u32,
-    accent_text: u32,
-    danger: u32,
-    good: u32,
-    wait: u32,
-    edge: u32,
-}
-
-const LIGHT: Palette = Palette {
-    bg: 0xF1F3F6,
-    card: 0xFFFFFF,
-    text: 0x191F28,
-    sub: 0x4E5866,
-    dim: 0x616B79,
-    track: 0xE3E7ED,
-    thumb: 0xFFFFFF,
-    fill: 0xECEFF3,
-    fill_hover: 0xE0E4EA,
-    accent: 0x1F6FF2,
-    accent_hover: 0x185CCB,
-    accent_soft: 0xE6F0FF,
-    accent_text: 0x185CCB,
-    danger: 0xD92D3A,
-    good: 0x12A150,
-    wait: 0xD98300,
-    edge: 0xD5DAE1,
-};
-
-const DARK: Palette = Palette {
-    bg: 0x15171B,
-    card: 0x202329,
-    text: 0xF3F5F8,
-    sub: 0xAEB6C2,
-    dim: 0x8C95A3,
-    track: 0x202329,
-    thumb: 0x3A3F49,
-    fill: 0x2E323A,
-    fill_hover: 0x3A3F49,
-    accent: 0x2A6DE0,
-    accent_hover: 0x3B7DEC,
-    accent_soft: 0x1B2C4A,
-    accent_text: 0x86B4FF,
-    danger: 0xFF7A82,
-    good: 0x35C773,
-    wait: 0xF2A53A,
-    edge: 0x343943,
-};
-
-/// Windows 10과 11에 모두 있는 Segoe MDL2 Assets 글리프
-mod glyph {
-    pub const SETTINGS: &str = "\u{E713}";
-    pub const SHRINK: &str = "\u{E73F}";
-    pub const EXPAND: &str = "\u{E740}";
-    pub const PIN: &str = "\u{E718}";
-    pub const PINNED: &str = "\u{E840}";
-    pub const HIDE: &str = "\u{E921}";
-    pub const CLOSE: &str = "\u{E711}";
-    pub const CHECK: &str = "\u{E73E}";
-    pub const DOWN: &str = "\u{E70D}";
-}
-
-struct Fonts {
-    title: IDWriteTextFormat,
-    model: IDWriteTextFormat,
-    value: IDWriteTextFormat,
-    body: IDWriteTextFormat,
-    strong: IDWriteTextFormat,
-    small: IDWriteTextFormat,
-    /// 두 줄까지 이어지는 안내 문구
-    notice: IDWriteTextFormat,
-    icon: IDWriteTextFormat,
-}
-
-impl Fonts {
-    fn new(lang: Lang) -> windows::core::Result<Self> {
-        let dw: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        // DirectWrite가 로케일에 맞는 한글·일본어·중국어 글꼴로 자동 이어 그린다.
-        let ui = w!("Segoe UI");
-        let locale = HSTRING::from(lang.locale_tag());
-        let (normal, semi) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-        Ok(Self {
-            title: make_format(&dw, ui, &locale, 14.0, semi)?,
-            model: make_format(&dw, ui, &locale, 18.0, semi)?,
-            value: make_format(&dw, ui, &locale, 21.0, semi)?,
-            body: make_format(&dw, ui, &locale, 12.5, normal)?,
-            strong: make_format(&dw, ui, &locale, 12.5, semi)?,
-            small: make_format(&dw, ui, &locale, 11.5, normal)?,
-            notice: {
-                let fmt = make_format(&dw, ui, &locale, 11.5, normal)?;
-                unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
-                fmt
-            },
-            icon: make_format(&dw, w!("Segoe MDL2 Assets"), &locale, 12.0, normal)?,
-        })
-    }
-}
-
-fn make_format(
-    dw: &IDWriteFactory,
-    font: PCWSTR,
-    locale: &HSTRING,
-    size: f32,
-    weight: DWRITE_FONT_WEIGHT,
-) -> windows::core::Result<IDWriteTextFormat> {
-    unsafe {
-        let fmt = dw.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, locale)?;
-        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        // 칸보다 긴 글자는 잘라 내지 않고 말줄임표로 끝낸다.
-        let trim = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
-        fmt.SetTrimming(&trim, &dw.CreateEllipsisTrimmingSign(&fmt)?)?;
-        Ok(fmt)
-    }
+    let base = HEADER_H + METRIC_H + GAP + MODEL_H + PAD + extra;
+    let sheet = match flags.sheet {
+        Sheet::None => 0.0,
+        sheet => {
+            let foot = sheet == Sheet::Models && snaps.node(flags.active_node).snap.llm.can_unload();
+            HEADER_H + GAP + sheet_height(sheet.len(snaps, flags.active_node), foot)
+        }
+    };
+    (360.0, base.max(sheet))
 }
 
 pub struct PulseRenderer {
@@ -322,11 +188,8 @@ impl PulseRenderer {
         flags.sheet_offset = flags.sheet_offset.min(flags.sheet.len(snaps, flags.active_node).saturating_sub(SHEET_ROWS));
 
         let mut ui = Ui {
+            c: Canvas { rt: &rt, brush: &brush, fonts: &self.fonts, p: if flags.dark { &DARK } else { &LIGHT } },
             d2d: &self.d2d,
-            rt: &rt,
-            brush: &brush,
-            fonts: &self.fonts,
-            p: if flags.dark { &DARK } else { &LIGHT },
             t: flags.lang.text(),
             flags,
             w: size.0 as f32 / scale,
@@ -344,19 +207,6 @@ impl PulseRenderer {
         }
         drawn
     }
-}
-
-fn color(rgb: u32, a: f32) -> D2D1_COLOR_F {
-    let c = |shift: u32| ((rgb >> shift) & 0xFF) as f32 / 255.0;
-    D2D1_COLOR_F { r: c(16), g: c(8), b: c(0), a }
-}
-
-fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
-    D2D_RECT_F { left, top, right, bottom }
-}
-
-fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
-    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
 fn gb(mb: u64) -> f64 {
@@ -383,30 +233,20 @@ fn model_title(node: &NodeSnapshot, t: &Text) -> String {
 }
 
 /// 메모리와 유지 시각을 한 줄로 적는다.
-fn model_detail(node: &Node, lang: Lang) -> String {
-    let t = lang.text();
-    let (node, error) = (&node.snap, &node.error);
-    let llm = &node.llm;
-    let memory = match (llm.vram_used_mb, node.hw.vram_total_mb) {
-        (0, _) if llm.state == LlmState::Offline && node.online => return t.searching_servers.into(),
-        (0, _) if llm.state == LlmState::Offline => return error.clone().unwrap_or_else(|| t.waiting_response.into()),
-        (0, _) => return lang.installed_count(llm.installed.len()),
+fn model_detail(node: &NodeSnapshot, lang: Lang) -> String {
+    let memory = match (node.llm.vram_used_mb, node.hw.vram_total_mb) {
+        (0, _) => String::new(),
         (used, Some(total)) if total > 0 => format!("VRAM {:.1} / {:.1}GB", gb(used), gb(total)),
         (used, _) => format!("VRAM {:.1}GB", gb(used)),
     };
-    match llm.ttl_label.strip_prefix('~') {
-        Some(until) => format!("{memory}  ·  {}", lang.until_time(until)),
-        None => memory,
-    }
+    let until = node.llm.ttl_label.strip_prefix('~').map(|t| lang.until_time(t));
+    [Some(memory), until].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  ·  ")
 }
 
 /// 한 번 그리는 동안 쓰는 도구 묶음.
 struct Ui<'a> {
+    c: Canvas<'a>,
     d2d: &'a ID2D1Factory,
-    rt: &'a ID2D1HwndRenderTarget,
-    brush: &'a ID2D1SolidColorBrush,
-    fonts: &'a Fonts,
-    p: &'static Palette,
     t: &'static Text,
     flags: &'a UiFlags,
     w: f32,
@@ -414,24 +254,14 @@ struct Ui<'a> {
     hits: Vec<(D2D_RECT_F, HitAction)>,
 }
 
+impl<'a> std::ops::Deref for Ui<'a> {
+    type Target = Canvas<'a>;
+    fn deref(&self) -> &Canvas<'a> {
+        &self.c
+    }
+}
+
 impl Ui<'_> {
-    unsafe fn paint_with(&self, rgb: u32, a: f32) -> &ID2D1SolidColorBrush {
-        self.brush.SetColor(&color(rgb, a));
-        self.brush
-    }
-
-    unsafe fn round(&self, r: D2D_RECT_F, radius: f32, rgb: u32) {
-        let shape = D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius };
-        self.rt.FillRoundedRectangle(&shape, self.paint_with(rgb, 1.0));
-    }
-
-    unsafe fn text(&self, font: &IDWriteTextFormat, s: &str, r: D2D_RECT_F, rgb: u32, align: DWRITE_TEXT_ALIGNMENT) {
-        let _ = font.SetTextAlignment(align);
-        let wide: Vec<u16> = s.encode_utf16().collect();
-        let brush = self.paint_with(rgb, 1.0);
-        self.rt.DrawText(&wide, font, &r, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-    }
-
     fn hovered(&self, r: &D2D_RECT_F) -> bool {
         contains(r, self.flags.hover_x, self.flags.hover_y)
     }
@@ -463,12 +293,13 @@ impl Ui<'_> {
             y += TABS_H;
         }
         if self.flags.compact {
-            self.llm_compact(y, node);
-            self.metrics(y + COMPACT_LLM_H + GAP, node)?;
+            self.metrics(y, node)?;
+            self.model_line(rect(PAD, y + COMPACT_METRIC_H, self.w - PAD, y + COMPACT_METRIC_H + COMPACT_MODEL_H), node);
         } else {
-            self.llm(y, node);
-            self.metrics(y + LLM_H + GAP, node)?;
-            self.footer(snaps, &node.snap);
+            self.metrics(y, node)?;
+            let row = rect(PAD, y + METRIC_H + GAP, self.w - PAD, y + METRIC_H + GAP + MODEL_H);
+            self.round(row, 14.0, if self.hovered(&row) { self.p.fill_hover } else { self.p.card });
+            self.model_line(row, node);
             match self.flags.sheet {
                 Sheet::None => {}
                 Sheet::Models => self.model_sheet(&node.snap),
@@ -478,8 +309,7 @@ impl Ui<'_> {
         self.header();
 
         // 밝은 배경화면 위에서도 창 경계가 보이게 한다.
-        let edge = D2D1_ROUNDED_RECT { rect: rect(0.5, 0.5, self.w - 0.5, self.h - 0.5), radiusX: 8.0, radiusY: 8.0 };
-        self.rt.DrawRoundedRectangle(&edge, self.paint_with(self.p.edge, 1.0), 1.0, None);
+        self.outline(rect(0.5, 0.5, self.w - 0.5, self.h - 0.5), 8.0, self.p.edge, 1.0);
         Ok(())
     }
 
@@ -562,62 +392,47 @@ impl Ui<'_> {
         }
     }
 
-    unsafe fn dot(&self, x: f32, y: f32, radius: f32, rgb: u32) {
-        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: radius, radiusY: radius };
-        self.rt.FillEllipse(&e, self.paint_with(rgb, 1.0));
-    }
-
-    /// 상태 점과 글자, 오른쪽 끝에 서버 이름.
-    unsafe fn status_line(&self, y: f32, node: &NodeSnapshot) {
-        let (label, c) = status(node.llm.state, self.p, self.t);
-        let (l, r) = (PAD + 16.0, self.w - PAD - 16.0);
-        self.dot(l + 4.0, y + 9.0, 4.0, c);
-        self.text(&self.fonts.small, label, rect(l + 15.0, y, l + 115.0, y + 18.0), self.p.sub, LEFT);
-        self.text(&self.fonts.small, node.llm.servers(), rect(l + 115.0, y, r, y + 18.0), self.p.dim, RIGHT);
-    }
-
-    unsafe fn llm(&mut self, y: f32, node: &Node) {
+    /// 모델은 자주 볼 정보가 아니라서 한 줄로만 보여 주고, 누르면 목록을 연다.
+    unsafe fn model_line(&mut self, r: D2D_RECT_F, node: &Node) {
         let snap = &node.snap;
-        self.round(rect(PAD, y, self.w - PAD, y + LLM_H), 14.0, self.p.card);
-        self.status_line(y + 14.0, snap);
-        let (l, r) = (PAD + 16.0, self.w - PAD - 16.0);
-        self.text(&self.fonts.model, &model_title(snap, self.t), rect(l, y + 36.0, r, y + 62.0), self.p.text, LEFT);
-        match node.notice() {
-            Some(notice) => self.text(&self.fonts.notice, notice, rect(l, y + 62.0, r, y + 95.0), self.p.danger, LEFT),
-            None if node.error.is_some() => {
-                let why = model_detail(node, self.flags.lang);
-                self.text(&self.fonts.notice, &why, rect(l, y + 62.0, r, y + 95.0), self.p.sub, LEFT)
-            }
-            None => self.text(&self.fonts.body, &model_detail(node, self.flags.lang), rect(l, y + 65.0, r, y + 83.0), self.p.sub, LEFT),
-        }
-
-        let (top, bottom) = (y + 98.0, y + 134.0);
-        let full = rect(l, top, r, bottom);
+        let state = snap.llm.state;
         let local = self.flags.active_node == ActiveNode::Local;
-        match snap.llm.state {
-            LlmState::Offline if local => self.button(full, self.t.start_ollama, true, HitAction::ToggleOllama),
-            LlmState::Offline => self.button(full, self.t.open_conn_settings, false, HitAction::OpenSettings),
-            LlmState::Loading => {
-                self.round(full, 10.0, self.p.fill);
-                self.text(&self.fonts.strong, self.t.please_wait, full, self.p.dim, CENTER);
-            }
-            LlmState::Loaded if snap.llm.can_unload() => {
-                let split = r - 96.0;
-                self.button(rect(l, top, split - GAP, bottom), self.t.change_model, true, HitAction::OpenModels);
-                self.button(rect(split, top, r, bottom), self.t.unload, false, HitAction::UnloadModel);
-            }
-            _ => self.button(full, self.t.select_model, true, HitAction::OpenModels),
-        }
-    }
+        let middle = (r.top + r.bottom) / 2.0;
+        let compact = self.flags.compact;
+        let left = r.left + if compact { 6.0 } else { 16.0 };
+        let mut right = r.right - if compact { 4.0 } else { 14.0 };
 
-    unsafe fn llm_compact(&mut self, y: f32, node: &Node) {
-        self.round(rect(PAD, y, self.w - PAD, y + COMPACT_LLM_H), 14.0, self.p.card);
-        self.status_line(y + 10.0, &node.snap);
-        let title = rect(PAD + 16.0, y + 30.0, self.w - PAD - 16.0, y + 52.0);
-        match node.notice() {
-            Some(notice) => self.text(&self.fonts.body, notice, title, self.p.danger, LEFT),
-            None => self.text(&self.fonts.title, &model_title(&node.snap, self.t), title, self.p.text, LEFT),
+        let offline_remote = state == LlmState::Offline && !local;
+        self.hit(r, match state {
+            LlmState::Loading => HitAction::Nothing,
+            LlmState::Offline => HitAction::OpenSettings,
+            _ => HitAction::OpenModels,
+        });
+        if let Some((text, ok)) = node.notice() {
+            self.dot(left + 3.5, middle, 3.5, if ok { self.p.good } else { self.p.danger });
+            let c = if ok { self.p.text } else { self.p.danger };
+            let font = if compact { &self.fonts.small } else { &self.fonts.notice };
+            self.text(font, text, rect(left + 16.0, r.top + 2.0, right, r.bottom - 2.0), c, LEFT);
+            return;
         }
+        if state == LlmState::Offline && local && !compact {
+            let b = rect(r.right - 120.0, middle - 14.0, r.right - 8.0, middle + 14.0);
+            self.button(b, self.t.start_ollama, false, HitAction::ToggleOllama);
+            right = b.left - 6.0;
+        } else if state == LlmState::Loading {
+            self.text(&self.fonts.small, self.t.status_loading, rect(right - 90.0, r.top, right, r.bottom), self.p.dim, RIGHT);
+            right -= 94.0;
+        } else {
+            self.text(&self.fonts.icon, glyph::RIGHT, rect(right - 14.0, r.top, right, r.bottom), self.p.dim, CENTER);
+            right -= 20.0;
+        }
+        self.dot(left + 3.5, middle, 3.5, status(state, self.p, self.t).1);
+        let title = match &node.error {
+            Some(why) if offline_remote => why.clone(),
+            _ => model_title(snap, self.t),
+        };
+        let font = if compact { &self.fonts.small } else { &self.fonts.body };
+        self.text(font, &title, rect(left + 16.0, r.top, right, r.bottom), self.p.sub, LEFT);
     }
 
     unsafe fn metrics(&mut self, y: f32, node: &Node) -> windows::core::Result<()> {
@@ -643,13 +458,13 @@ impl Ui<'_> {
             String::new()
         };
         let cells = [
-            ("CPU".to_string(), Some(hw.cpu_pct), cores, history.points(|s| Some(s.cpu))),
-            (self.t.memory.to_string(), Some(hw.ram_pct), memory, history.points(|s| Some(s.ram))),
-            (gpu_label, gpu.pct, gpu_detail, history.points(|s| s.gpus.get(index).copied().flatten())),
+            (self.p.cpu, "CPU".to_string(), Some(hw.cpu_pct), cores, history.points(|s| Some(s.cpu))),
+            (self.p.ram, self.t.memory.to_string(), Some(hw.ram_pct), memory, history.points(|s| Some(s.ram))),
+            (self.p.gpu, gpu_label, gpu.pct, gpu_detail, history.points(|s| s.gpus.get(index).copied().flatten())),
         ];
 
         let width = (self.w - PAD * 2.0 - GAP * 2.0) / 3.0;
-        for (i, (label, pct, detail, points)) in cells.iter().enumerate() {
+        for (i, (line, label, pct, detail, points)) in cells.iter().enumerate() {
             let x = PAD + i as f32 * (width + GAP);
             let (l, r) = (x + 12.0, x + width - 8.0);
             let value = pct.map_or("–".to_string(), |p| format!("{p}%"));
@@ -659,12 +474,18 @@ impl Ui<'_> {
                 self.text(&self.fonts.small, label, rect(l, y + 7.0, r, y + 23.0), self.p.dim, LEFT);
                 self.text(&self.fonts.title, &value, rect(l, y + 25.0, r, y + 45.0), value_color, LEFT);
             } else {
-                let card = rect(x, y, x + width, y + METRIC_H);
-                self.round(card, 14.0, self.p.card);
+                self.round(rect(x, y, x + width, y + METRIC_H), 16.0, self.p.card);
                 self.text(&self.fonts.small, label, rect(l, y + 10.0, r, y + 26.0), self.p.dim, LEFT);
-                self.text(&self.fonts.value, &value, rect(l, y + 26.0, r, y + 52.0), value_color, LEFT);
-                self.graph(rect(l, y + 58.0, x + width - 12.0, y + 82.0), points)?;
-                self.text(&self.fonts.small, detail, rect(l, y + 87.0, r, y + 104.0), self.p.dim, LEFT);
+                self.text(&self.fonts.value, &value, rect(l, y + 26.0, r, y + 56.0), value_color, LEFT);
+                self.graph(rect(l, y + 62.0, x + width - 12.0, y + 88.0), points, *line)?;
+                self.text(&self.fonts.small, detail, rect(l, y + 93.0, r, y + 110.0), self.p.dim, LEFT);
+                // 비우기는 이 PC에서만 할 수 있다.
+                if i == 1 && self.flags.active_node == ActiveNode::Local {
+                    let b = rect(x + width - 50.0, y + 7.0, x + width - 7.0, y + 28.0);
+                    self.round(b, 10.5, if self.hovered(&b) { self.p.fill_hover } else { self.p.fill });
+                    self.text(&self.fonts.tiny, self.t.clean, b, self.p.accent_text, CENTER);
+                    self.hit(b, HitAction::CleanMemory);
+                }
             }
             if i == 2 && hw.gpus.len() > 1 {
                 let bottom = y + if self.flags.compact { COMPACT_METRIC_H } else { METRIC_H };
@@ -675,7 +496,7 @@ impl Ui<'_> {
     }
 
     /// 최근 5분 그래프. 점은 0~1로 정규화되어 있고 x=1이 지금이다.
-    unsafe fn graph(&self, r: D2D_RECT_F, points: &[(f32, f32)]) -> windows::core::Result<()> {
+    unsafe fn graph(&self, r: D2D_RECT_F, points: &[(f32, f32)], rgb: u32) -> windows::core::Result<()> {
         let base = (D2D_POINT_2F { x: r.left, y: r.bottom }, D2D_POINT_2F { x: r.right, y: r.bottom });
         self.rt.DrawLine(base.0, base.1, self.paint_with(self.p.fill, 1.0), 1.0, None);
         let at: Vec<_> = points
@@ -691,7 +512,7 @@ impl Ui<'_> {
         sink.AddLine(D2D_POINT_2F { x: last.x, y: r.bottom });
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
-        self.rt.FillGeometry(&area, self.paint_with(self.p.accent, 0.14), None);
+        self.rt.FillGeometry(&area, self.paint_with(rgb, 0.16), None);
 
         let line = self.d2d.CreatePathGeometry()?;
         let sink = line.Open()?;
@@ -699,22 +520,8 @@ impl Ui<'_> {
         sink.AddLines(&at);
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()?;
-        self.rt.DrawGeometry(&line, self.paint_with(self.p.accent, 1.0), 1.6, None);
+        self.rt.DrawGeometry(&line, self.paint_with(rgb, 1.0), 1.8, None);
         Ok(())
-    }
-
-    unsafe fn footer(&self, snaps: &Snapshots, node: &NodeSnapshot) {
-        let (top, bottom) = (self.h - FOOTER_H, self.h);
-        let own = format!(
-            "v{}  ·  {} {:.0}MB",
-            env!("CARGO_PKG_VERSION"),
-            self.t.widget_label,
-            snaps.local.snap.self_ram_kb as f64 / 1024.0
-        );
-        self.text(&self.fonts.small, &own, rect(PAD + 4.0, top, 185.0, bottom), self.p.dim, LEFT);
-        if let Some(gpu) = node.hw.gpus.get(self.flags.gpu_index) {
-            self.text(&self.fonts.small, &gpu.name, rect(185.0, top, self.w - PAD - 4.0, bottom), self.p.dim, RIGHT);
-        }
     }
 
     unsafe fn model_sheet(&mut self, node: &NodeSnapshot) {
@@ -734,7 +541,8 @@ impl Ui<'_> {
         });
         let info_w = if several_servers { 134.0 } else { 76.0 };
         let count = self.flags.lang.sheet_installed_count(models.len());
-        self.sheet(self.t.select_model, &count, self.t.no_switchable_models, rows.collect(), info_w);
+        let foot = node.llm.can_unload().then(|| model_detail(node, self.flags.lang));
+        self.sheet(self.t.select_model, &count, self.t.no_switchable_models, rows.collect(), info_w, foot);
     }
 
     /// 장비마다 지금 쓰는 모델과 사용률을 한눈에 보여 준다.
@@ -757,18 +565,18 @@ impl Ui<'_> {
         });
         let rows: Vec<_> = rows.collect();
         let count = self.flags.lang.devices_short_count(rows.len());
-        self.sheet(self.t.select_device, &count, "", rows, 190.0);
+        self.sheet(self.t.select_device, &count, "", rows, 190.0, None);
     }
 
     /// 아래에서 올라온 목록. 바깥을 누르면 닫힌다.
-    unsafe fn sheet(&mut self, title: &str, count: &str, empty: &str, items: Vec<Row>, info_w: f32) {
+    unsafe fn sheet(&mut self, title: &str, count: &str, empty: &str, items: Vec<Row>, info_w: f32, foot: Option<String>) {
         let content = rect(0.0, HEADER_H, self.w, self.h);
         self.rt.FillRectangle(&content, self.paint_with(0x000000, if self.flags.dark { 0.55 } else { 0.38 }));
         self.hits.clear();
         self.hit(content, HitAction::CloseSheet);
 
         let total = items.len();
-        let top = sheet_top(self.h, total);
+        let top = self.h - sheet_height(total, foot.is_some());
         // 아래쪽 모서리는 창 밖으로 내보내 창의 둥근 모서리와 겹치지 않게 한다.
         self.round(rect(0.0, top, self.w, self.h + 20.0), 16.0, self.p.card);
         self.hit(rect(0.0, top, self.w, self.h), HitAction::Nothing);
@@ -812,6 +620,12 @@ impl Ui<'_> {
             }
             self.hit(r, row.action);
         }
+        if let Some(detail) = foot {
+            let y = self.h - SHEET_FOOT - 2.0;
+            let b = rect(self.w - 98.0, y + 4.0, self.w - 16.0, y + 34.0);
+            self.text(&self.fonts.small, &detail, rect(22.0, b.top, b.left - 8.0, b.bottom), self.p.dim, LEFT);
+            self.button(b, self.t.unload, false, HitAction::UnloadModel);
+        }
         if total > SHEET_ROWS {
             let track = SHEET_ROWS as f32 * ROW_H - 2.0;
             let bar = track * SHEET_ROWS as f32 / total as f32;
@@ -838,8 +652,11 @@ fn devices(snaps: &Snapshots) -> Vec<(ActiveNode, &Node)> {
 const SHEET_HEAD: f32 = 50.0;
 const ROW_H: f32 = 40.0;
 
-fn sheet_top(height: f32, rows: usize) -> f32 {
-    height - (SHEET_HEAD + rows.clamp(1, SHEET_ROWS) as f32 * ROW_H + 10.0)
+/// 아래에 내리기 버튼이 있는 줄
+const SHEET_FOOT: f32 = 42.0;
+
+fn sheet_height(rows: usize, foot: bool) -> f32 {
+    SHEET_HEAD + rows.clamp(1, SHEET_ROWS) as f32 * ROW_H + 10.0 + if foot { SHEET_FOOT } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -847,34 +664,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sheet_fits_below_the_header() {
-        let (_, h) = window_size(false, false, false);
-        assert!(sheet_top(h, 99) >= HEADER_H);
-    }
-
-    /// 글자색과 바탕의 명도 대비가 WCAG AA(4.5:1)를 넘는지 확인한다.
-    #[test]
-    fn text_colors_meet_contrast() {
-        let lum = |c: u32| {
-            let f = |s: u32| {
-                let v = ((c >> s) & 0xFF) as f64 / 255.0;
-                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * f(16) + 0.7152 * f(8) + 0.0722 * f(0)
-        };
-        let ratio = |a: u32, b: u32| {
-            let (a, b) = (lum(a), lum(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        };
-        for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
-            for (what, fg, bg) in [
-                ("text", p.text, p.card), ("sub", p.sub, p.card), ("dim", p.dim, p.card), ("dim on bg", p.dim, p.bg),
-                ("tab", p.sub, p.track), ("selected tab", p.text, p.thumb), ("danger", p.danger, p.card), ("accent", p.accent_text, p.accent_soft),
-                ("button", 0xFFFFFF, p.accent), ("wait", p.text, p.fill),
-            ] {
-                let r = ratio(fg, bg);
-                assert!(r >= 4.5, "{name} {what}: {r:.2}");
-            }
-        }
+    fn sheet_holds_only_the_visible_rows() {
+        assert_eq!(sheet_height(0, false), sheet_height(1, false));
+        assert_eq!(sheet_height(99, true), sheet_height(SHEET_ROWS, true));
     }
 }

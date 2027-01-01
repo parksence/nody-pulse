@@ -56,6 +56,7 @@ const CMD_SETTINGS: usize = 2009;
 const CMD_UPDATE: usize = 2010;
 const CMD_CHECK_UPDATE: usize = 2011;
 const CMD_COPY_CODE: usize = 2012;
+const CMD_CLEAN: usize = 2013;
 const CMD_QUIT: usize = 2099;
 const CMD_MODEL_BASE: usize = 3000;
 
@@ -67,6 +68,8 @@ struct WindowState {
     tray_models: Vec<InstalledModel>,
     taskbar_created: u32,
     scale: f32,
+    /// 목록을 펼치느라 창을 옮겼다면 원래 있던 자리
+    home: Option<(i32, i32)>,
 }
 
 thread_local! {
@@ -110,7 +113,7 @@ unsafe fn acquire_single_instance(wait: bool) -> windows::core::Result<bool> {
     }
 }
 
-fn is_dark(cfg: &AppConfig) -> bool {
+pub fn is_dark(cfg: &AppConfig) -> bool {
     match cfg.theme.as_str() {
         "light" => false,
         "dark" => true,
@@ -199,6 +202,7 @@ pub fn run() -> windows::core::Result<()> {
             tray_models: Vec::new(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             scale,
+            home: None,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(state));
         shared.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -263,7 +267,7 @@ pub fn run() -> windows::core::Result<()> {
     }
 }
 
-unsafe fn set_dwm(hwnd: HWND, attr: i32, value: i32) {
+pub unsafe fn set_dwm(hwnd: HWND, attr: i32, value: i32) {
     let attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(attr);
     let _ = DwmSetWindowAttribute(hwnd, attr, &value as *const _ as *const _, size_of::<i32>() as u32);
 }
@@ -283,25 +287,36 @@ fn z_order(pinned: bool) -> HWND {
 }
 
 fn resize_widget(hwnd: HWND) {
-    let Some((w, h, pinned)) = with_app(|st| {
-        let (w, h) = {
-            let s = st.shared.read();
-            window_size(st.flags.compact, !s.remotes.is_empty(), s.update != Update::None)
-        };
+    let Some((w, h, pinned, sheet_open)) = with_app(|st| {
+        let (w, h) = window_size(&st.flags, &st.shared.read());
         let px = |v: f32| (v * st.scale).round() as i32;
-        (px(w), px(h), st.flags.pinned)
+        (px(w), px(h), st.flags.pinned, st.flags.sheet != Sheet::None)
     }) else {
         return;
     };
     unsafe {
-        // 커지면서 화면 밖으로 나가는 만큼만 안쪽으로 당긴다. 크기가 그대로면 사용자가 둔 자리를 지킨다.
+        // 커지면서 화면 밖으로 나가는 만큼만 안쪽으로 당기고, 목록을 닫으면 원래 자리로 돌려놓는다.
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
+        if (r.right - r.left, r.bottom - r.top) == (w, h) {
+            let _ = SetWindowPos(hwnd, z_order(pinned), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = InvalidateRect(hwnd, None, false);
+            return;
+        }
         let grew = w > r.right - r.left || h > r.bottom - r.top;
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if grew && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            let at = (r.left, r.top);
             r.left = r.left.min(mi.rcWork.right - w).max(mi.rcWork.left);
             r.top = r.top.min(mi.rcWork.bottom - h).max(mi.rcWork.top);
+            if sheet_open && at != (r.left, r.top) {
+                with_app(|st| st.home.get_or_insert(at).to_owned());
+            }
+        }
+        if !sheet_open {
+            if let Some((x, y)) = with_app(|st| st.home.take()).flatten() {
+                (r.left, r.top) = (x, y);
+            }
         }
         let _ = SetWindowPos(hwnd, z_order(pinned), r.left, r.top, w, h, SWP_NOACTIVATE);
         let _ = InvalidateRect(hwnd, None, false);
@@ -401,14 +416,20 @@ fn apply_action(hwnd: HWND, action: HitAction) {
             resize_widget(hwnd);
         }
         HitAction::CloseSheet => flags(|f| f.sheet = Sheet::None),
-        HitAction::OpenModels => flags(|f| (f.sheet, f.sheet_offset) = (Sheet::Models, 0)),
+        HitAction::OpenModels => flags(|f| (f.sheet, f.sheet_offset, f.compact) = (Sheet::Models, 0, false)),
         // 간단히 보기에는 목록을 펼칠 자리가 없어 자세히 보기로 바꾼다.
         HitAction::OpenDevices => flags(|f| (f.sheet, f.sheet_offset, f.compact) = (Sheet::Devices, 0, false)),
         HitAction::PickModel(model) => {
             flags(|f| f.sheet = Sheet::None);
             pick_model(hwnd, model);
         }
+        HitAction::CleanMemory => {
+            if let Some(shared) = shared() {
+                worker::clean_memory(&shared);
+            }
+        }
         HitAction::UnloadModel => {
+            flags(|f| f.sheet = Sheet::None);
             if let Some((shared, which)) = with_app(|st| (Arc::clone(&st.shared), st.flags.active_node)) {
                 worker::unload_models(&shared, which);
             }
@@ -471,6 +492,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     }
     item(MF_STRING, CMD_UNLOAD_LLM, t.unload_model);
     item(MF_STRING, CMD_TOGGLE_OLLAMA, t.toggle_ollama);
+    item(MF_STRING, CMD_CLEAN, t.clean_memory);
     line();
     item(checked(platform::autostart_enabled()), CMD_AUTOSTART, t.autostart_win);
     if sharing {
@@ -497,6 +519,7 @@ fn run_command(hwnd: HWND, id: usize) {
         CMD_TOGGLE_LOCK => apply_action(hwnd, HitAction::ToggleLock),
         CMD_UNLOAD_LLM => apply_action(hwnd, HitAction::UnloadModel),
         CMD_TOGGLE_OLLAMA => apply_action(hwnd, HitAction::ToggleOllama),
+        CMD_CLEAN => apply_action(hwnd, HitAction::CleanMemory),
         CMD_UPDATE => {
             let Some(s) = shared() else { return };
             if s.staged().is_some() {
@@ -594,7 +617,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Some((state, tip, visible)) = info {
                 with_app(|st| st.tray.update(state, &tip));
                 if visible {
-                    let _ = InvalidateRect(hwnd, None, false);
+                    // 펼친 목록의 줄 수가 바뀌었으면 창 높이도 맞춘다.
+                    resize_widget(hwnd);
                 }
             }
         }
@@ -649,7 +673,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             });
             match hit {
                 Some((y, HitAction::DragHeader)) if msg == WM_LBUTTONDBLCLK => {
-                    if y <= 48.0 {
+                    if y <= 44.0 {
                         apply_action(hwnd, HitAction::ToggleCompact);
                     }
                 }
@@ -659,6 +683,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_NCLBUTTONDBLCLK => {}
         WM_EXITSIZEMOVE => {
+            with_app(|st| st.home = None);
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r).is_ok() {
                 WindowPos { x: r.left, y: r.top }.save(&WindowPos::default_path());

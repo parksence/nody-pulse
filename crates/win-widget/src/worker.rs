@@ -1,5 +1,6 @@
 //! 백그라운드 스레드. 측정, LLM 조회, 모델 교체를 따로 돌려서 로드가 길어져도 수치가 멈추지 않는다.
 
+use crate::platform;
 use crate::state::{device_id, ActiveNode, AppShared, Wake};
 use nody_pulse_core::config::{ConfigFile, Reload};
 use nody_pulse_core::device::Device;
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -255,6 +257,22 @@ pub fn unload_models(shared: &Arc<AppShared>, which: ActiveNode) {
     start_job(shared, which, shared.lang().text().unloading_model.to_string(), move |shared| match which {
         ActiveNode::Remote(id) => post_remote(shared, id, "/llm/unload", serde_json::json!({})),
         ActiveNode::Local => shared.control.unload(&Endpoints::from(&*shared.config()), &loaded),
+    });
+}
+
+/// 다른 프로그램이 당장 쓰지 않는 메모리를 비우고 결과를 위젯에 보여 준다.
+pub fn clean_memory(shared: &Arc<AppShared>) {
+    if shared.cleaning.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        let freed_mb = platform::trim_memory();
+        let lang = shared.lang();
+        // 이보다 적으면 측정 오차와 구분되지 않는다.
+        shared.info(if freed_mb >= 100 { lang.memory_freed(freed_mb as f64 / 1024.0) } else { lang.text().clean_none.into() });
+        shared.cleaning.store(false, Ordering::Relaxed);
+        shared.wake(Wake::Now);
     });
 }
 

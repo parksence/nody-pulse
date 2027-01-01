@@ -42,7 +42,8 @@ pub struct Node {
     pub busy: Option<String>,
     /// 연결하지 못한 이유
     pub error: Option<String>,
-    notice: Option<(String, Instant)>,
+    /// 문구, 사라질 시각, 좋은 소식인지
+    notice: Option<(String, Instant, bool)>,
 }
 
 impl Node {
@@ -62,8 +63,9 @@ impl Node {
         self.notice = None;
     }
 
-    pub fn notice(&self) -> Option<&str> {
-        self.notice.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(t, _)| t.as_str())
+    /// 보여 줄 문구와 좋은 소식인지
+    pub fn notice(&self) -> Option<(&str, bool)> {
+        self.notice.as_ref().filter(|(_, until, _)| Instant::now() < *until).map(|(t, _, ok)| (t.as_str(), *ok))
     }
 }
 
@@ -107,6 +109,8 @@ pub struct AppShared {
     server: Mutex<Option<(Options, Server)>>,
     /// 끝난 뒤 새 버전으로 다시 실행할지
     pub relaunch: AtomicBool,
+    /// 메모리를 비우는 중인지
+    pub cleaning: AtomicBool,
     pub control: LlmControl,
     pub visible: AtomicBool,
     pub session_locked: AtomicBool,
@@ -142,6 +146,7 @@ impl AppShared {
             staged: Mutex::default(),
             server: Mutex::default(),
             relaunch: AtomicBool::new(false),
+            cleaning: AtomicBool::new(false),
             control: LlmControl::new(),
             visible: AtomicBool::new(true),
             session_locked: AtomicBool::new(false),
@@ -205,7 +210,7 @@ impl AppShared {
         if cfg.share && cfg.share_token.len() < nody_pulse_agent::MIN_TOKEN {
             match share::random_token() {
                 Ok(tok) => cfg.share_token = tok,
-                Err(e) => return self.balloon(t.sec_share_pc, e),
+                Err(e) => return self.balloon(t.share_failed_title, e),
             }
             let _ = cfg.save(&self.config_path);
             *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg.clone());
@@ -269,8 +274,17 @@ impl AppShared {
 
     /// 위젯 안에 잠시 보이는 오류 문구.
     pub fn notice(&self, which: ActiveNode, text: impl Into<String>) {
+        self.show_notice(which, text.into(), 12, false);
+    }
+
+    /// 잘 끝난 일을 잠깐 알린다.
+    pub fn info(&self, text: impl Into<String>) {
+        self.show_notice(ActiveNode::Local, text.into(), 6, true);
+    }
+
+    fn show_notice(&self, which: ActiveNode, text: String, secs: u64, ok: bool) {
         if let Some(n) = self.write().node_mut(which) {
-            n.notice = Some((text.into(), Instant::now() + Duration::from_secs(12)));
+            n.notice = Some((text, Instant::now() + Duration::from_secs(secs), ok));
         }
         self.repaint();
     }
