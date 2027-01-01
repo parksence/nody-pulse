@@ -287,10 +287,10 @@ fn z_order(pinned: bool) -> HWND {
 }
 
 fn resize_widget(hwnd: HWND) {
-    let Some((w, h, pinned, sheet_open)) = with_app(|st| {
+    let Some((w, h, sheet_open)) = with_app(|st| {
         let (w, h) = window_size(&st.flags, &st.shared.read());
         let px = |v: f32| (v * st.scale).round() as i32;
-        (px(w), px(h), st.flags.pinned, st.flags.sheet != Sheet::None)
+        (px(w), px(h), st.flags.sheet != Sheet::None)
     }) else {
         return;
     };
@@ -299,7 +299,6 @@ fn resize_widget(hwnd: HWND) {
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
         if (r.right - r.left, r.bottom - r.top) == (w, h) {
-            let _ = SetWindowPos(hwnd, z_order(pinned), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             let _ = InvalidateRect(hwnd, None, false);
             return;
         }
@@ -318,7 +317,8 @@ fn resize_widget(hwnd: HWND) {
                 (r.left, r.top) = (x, y);
             }
         }
-        let _ = SetWindowPos(hwnd, z_order(pinned), r.left, r.top, w, h, SWP_NOACTIVATE);
+        // 앞뒤 순서까지 바꾸면 열어 둔 설정 창을 덮는다.
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -405,7 +405,14 @@ fn apply_action(hwnd: HWND, action: HitAction) {
             f.compact = !f.compact;
             f.sheet = Sheet::None;
         }),
-        HitAction::TogglePin => flags(|f| f.pinned = !f.pinned),
+        HitAction::TogglePin => {
+            flags(|f| f.pinned = !f.pinned);
+            if let Some(pinned) = with_app(|st| st.flags.pinned) {
+                unsafe {
+                    let _ = SetWindowPos(hwnd, z_order(pinned), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
         HitAction::NextGpu => flags(|f| f.gpu_index += 1),
         HitAction::SelectNode(n) => {
             with_app(|st| {

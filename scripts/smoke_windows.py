@@ -21,13 +21,14 @@ from PIL import ImageGrab
 import mocks
 
 user32 = ctypes.windll.user32
-for name in ("FindWindowW", "GetDlgItem"):
+for name in ("FindWindowW", "GetDlgItem", "GetWindow"):
     getattr(user32, name).restype = wintypes.HWND
 user32.GetDlgItem.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
@@ -273,6 +274,18 @@ def type_in(cid, text):
 
 
 shot("8-settings-models", dlg)
+
+
+def above(a, b):
+    """창 a가 b보다 앞에 있는지."""
+    while b := user32.GetWindow(b, 3):  # GW_HWNDPREV
+        if b == a:
+            return True
+    return False
+
+
+time.sleep(5)  # 위젯이 몇 번 갱신될 시간
+assert above(dlg, hwnd), "위젯이 설정 창을 덮었다"
 press(SWAP)
 wait("스위치가 바로 저장됨", lambda: saved("auto_swap_unload") is False)
 press(SWAP)
