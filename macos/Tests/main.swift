@@ -29,6 +29,10 @@ func check(_ ok: Bool, _ what: String) {
 final class ActiveWindow: NSWindow {
     override var isKeyWindow: Bool { true }
     override var isMainWindow: Bool { true }
+    // 시험 프로그램은 앞에 나서지 않으므로, AppKit이 묻는 "쓰는 중인 모양"도 직접 답한다.
+    @objc(_hasActiveAppearance) func hasActiveAppearance() -> Bool { true }
+    @objc(_hasActiveControls) func hasActiveControls() -> Bool { true }
+    @objc(_hasKeyAppearance) func hasKeyAppearance() -> Bool { true }
 }
 
 @MainActor func shot<V: View>(_ root: V, _ name: String, dark: Bool = false) async {
@@ -268,6 +272,9 @@ func mockGets() async -> [String: Int] {
     await testCopyNotice(store, &domain)
     await shot(store, "3-remote-dark", dark: true)
 
+    if store.isSharing {
+        await until("이 Mac의 공유 서버에도 연결") { store.remotes.first { $0.device.addr == "127.0.0.1:39436" }?.node.online == true }
+    }
     store.sheet = .devices
     await shot(store, "4-device-sheet")
     await shot(store, "4-device-sheet-dark", dark: true)

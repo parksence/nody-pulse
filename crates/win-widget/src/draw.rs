@@ -1,6 +1,7 @@
 //! 위젯과 설정 창이 함께 쓰는 색, 글꼴, 아이콘과 그리기 도구.
 
 use nody_pulse_core::i18n::Lang;
+use std::borrow::Cow;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
@@ -13,8 +14,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING, DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 
 pub const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
@@ -138,12 +138,27 @@ fn ui_fonts(lang: Lang) -> &'static [&'static str] {
     }
 }
 
-/// 띄어 쓰는 언어는 낱말째로 줄을 바꾸고, 한 낱말이 칸보다 길 때만 나눈다.
-fn wrapping(lang: Lang) -> DWRITE_WORD_WRAPPING {
-    match lang {
-        Lang::Ja | Lang::ZhCn | Lang::ZhTw => DWRITE_WORD_WRAPPING_WRAP,
-        Lang::Ko | Lang::En | Lang::Es | Lang::De | Lang::Fr => DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+/// 줄이 넘칠 때 띄어쓰기 자리에서만 줄을 바꾼다. 한 낱말이 칸보다 길면 그대로 두어 그릴 때 나뉘게 한다.
+fn keep_words(s: &str, fits: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (n, paragraph) in s.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let mut line = out.len();
+        for word in paragraph.split(' ') {
+            let end = out.len();
+            if end > line {
+                out.push(' ');
+            }
+            out.push_str(word);
+            if end > line && !fits(&out[line..]) {
+                out.replace_range(end..end + 1, "\n");
+                line = end + 1;
+            }
+        }
     }
+    out
 }
 
 pub struct Fonts {
@@ -163,6 +178,8 @@ pub struct Fonts {
     /// 여러 줄로 이어지는 안내 문구
     pub notice: IDWriteTextFormat,
     pub icon: IDWriteTextFormat,
+    /// DirectWrite는 한글을 음절마다 끊으므로 한국어는 줄 바꿀 자리를 직접 정한다.
+    by_word: bool,
 }
 
 const NOTICE_SIZE: f32 = 12.0;
@@ -197,12 +214,13 @@ impl Fonts {
             notice: {
                 let fmt = make(ui, NOTICE_SIZE, normal)?;
                 unsafe {
-                    fmt.SetWordWrapping(wrapping(lang))?;
+                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
                     fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, NOTICE_LINE, NOTICE_LINE * 0.78)?;
                 }
                 fmt
             },
             icon: make(icons, 12.0, normal)?,
+            by_word: lang == Lang::Ko,
             dw,
         })
     }
@@ -216,6 +234,22 @@ impl Fonts {
             }
         });
         (m.widthIncludingTrailingWhitespace, m.height)
+    }
+
+    /// 여러 줄 안내를 `width`에 맞춰 줄을 나눈 글자
+    pub fn wrap_note<'a>(&self, s: &'a str, width: f32) -> Cow<'a, str> {
+        let fits = |line: &str| self.width(&self.notice, line) <= width;
+        if !self.by_word || fits(s) {
+            return Cow::Borrowed(s);
+        }
+        Cow::Owned(keep_words(s, fits))
+    }
+
+    /// 여러 줄 안내를 `width`에 맞춰 줄을 나눈 글자와 그 높이
+    pub fn note(&self, s: &str, width: f32) -> (String, f32) {
+        let s = self.wrap_note(s, width).into_owned();
+        let height = self.measure(&self.notice, &s, width).1;
+        (s, height)
     }
 
     /// `width` 안에 그렸을 때 줄마다 담기는 글자
@@ -390,6 +424,16 @@ mod tests {
         for s in ["", "GPU 91°C", &"가".repeat(128), &"가".repeat(129), &"a😀".repeat(50)] {
             assert_eq!(with_utf16(s, String::from_utf16_lossy), s);
         }
+    }
+
+    #[test]
+    fn lines_break_only_at_spaces() {
+        let wrap = |s: &str| keep_words(s, |line| line.chars().count() <= 6);
+        assert_eq!(wrap("붙여 넣으세요."), "붙여\n넣으세요.");
+        assert_eq!(wrap("가 나 다 라 마"), "가 나 다\n라 마");
+        assert_eq!(wrap("가 나\n\n다"), "가 나\n\n다");
+        assert_eq!(wrap("아주아주긴낱말입니다 끝"), "아주아주긴낱말입니다\n끝");
+        assert_eq!(wrap(""), "");
     }
 
     #[test]

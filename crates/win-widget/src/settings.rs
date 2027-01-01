@@ -250,7 +250,7 @@ unsafe fn rebuild() {
                 device_page: d.device_page,
                 error: d.error.clone(),
                 message: d.message.clone(),
-                note_height: &|s, w| d.fonts.measure(&d.fonts.notice, s, w).1,
+                wrap_note: &|s, w| d.fonts.note(s, w),
             })
         };
         if next == d.scene && stale != Some(true) {

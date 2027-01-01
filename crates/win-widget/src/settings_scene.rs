@@ -145,8 +145,8 @@ pub struct Input<'a> {
     pub error: Option<(usize, String)>,
     /// 연결 코드를 복사한 결과. 제목과 설명이다.
     pub message: Option<(String, String)>,
-    /// 여러 줄 설명을 주어진 너비에 그렸을 때의 높이
-    pub note_height: &'a dyn Fn(&str, f32) -> f32,
+    /// 여러 줄 설명을 주어진 너비에 맞춰 줄을 나눈 글자와 그 높이
+    pub wrap_note: &'a dyn Fn(&str, f32) -> (String, f32),
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -234,7 +234,8 @@ impl Scene {
 
     /// 여러 줄 설명을 적고 그 아래로 내려간다.
     fn note(&mut self, i: &Input, text: &str, left: f32, right: f32, tone: Tone) {
-        let h = (i.note_height)(text, right - left).ceil();
+        let (text, h) = (i.wrap_note)(text, right - left);
+        let h = h.ceil();
         self.text(Face::Note, text, rect(left, self.y, right, self.y + h), tone, Align::Left);
         self.y += h;
     }
@@ -500,7 +501,7 @@ mod tests {
                         device_page: 0,
                         error: (state == State::FullWithError).then(|| (wrong.0, wrong.1.into())),
                         message: message.map(|m| (t.code_copied_title.into(), m.replace("\n\n", "\n"))),
-                        note_height: &|s, w| fonts.measure(&fonts.notice, s, w).1,
+                        wrap_note: &|s, w| fonts.note(s, w),
                     });
                     check(&format!("{lang:?} {page:?} {state:?}"), page, state, &fonts, &scene);
                 }

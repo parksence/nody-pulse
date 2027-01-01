@@ -939,9 +939,9 @@ struct SettingsView: View {
                     }
                 }
             }
-            .padding(.bottom, 16)
+            .padding(.bottom, 28)
         }
-        .padding(.bottom, -16)  // 넘치는 목록은 창 끝까지 이어져 보이게 한다.
+        .padding(.bottom, -28)  // 넘치는 목록은 창 끝까지 이어져 보이게 한다.
     }
 
     private func copyCode() {

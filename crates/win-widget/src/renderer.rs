@@ -486,8 +486,12 @@ impl Ui<'_> {
         if let Some((text, ok)) = node.notice() {
             self.dot(left + 4.0, middle, 4.0, if ok { self.p.good } else { self.p.danger });
             let c = if ok { self.p.text } else { self.p.danger };
-            let font = if compact { &self.fonts.small } else { &self.fonts.notice };
-            self.text(font, text, rect(left + 18.0, r.top + 4.0, right, r.bottom - 4.0), c, LEFT);
+            let at = rect(left + 18.0, r.top + 4.0, right, r.bottom - 4.0);
+            if compact {
+                self.text(&self.fonts.small, text, at, c, LEFT);
+            } else {
+                self.text(&self.fonts.notice, &self.fonts.wrap_note(text, at.right - at.left), at, c, LEFT);
+            }
             return;
         }
         if state == LlmState::Offline && local && !compact {

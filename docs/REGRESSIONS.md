@@ -89,8 +89,9 @@
 ## REG-011 한국어 설명이 낱말 중간에서 줄이 바뀜
 
 - 증상: "넣으세요."가 "넣으세"와 "요."로 나뉘어 마지막 줄에 한 글자만 남음
-- 원인 (Root Cause): DirectWrite의 기본 줄바꿈(`WRAP`)은 한글을 음절마다 끊을 수 있다고 봄
-- 수정 (Fix): 띄어 쓰는 언어의 안내 문구는 낱말째로 줄을 바꾸고, 한 낱말이 칸보다 길 때만 나눔
+- 원인 (Root Cause): DirectWrite는 한글을 음절마다 끊을 수 있다고 봄. 줄바꿈 방식을 `EMERGENCY_BREAK`로 바꿔도 같음
+- 수정 (Fix): 한국어 안내는 글꼴로 너비를 재서 띄어쓰기 자리에서 줄을 바꾸고, 한 낱말이 칸보다 길 때만 나눔
+- 자동 검사 (Guard): `crates/win-widget/src/draw.rs` → `lines_break_only_at_spaces`
 - 자동 검사 (Guard): `crates/win-widget/src/settings_scene.rs` → `notes_wrap_between_words`
 
 ## REG-012 어두운 모드에서 입력칸 안내 글자가 보이지 않음
