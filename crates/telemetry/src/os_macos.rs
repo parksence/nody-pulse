@@ -14,7 +14,7 @@ impl Os {
         unsafe {
             let mut info: libc::host_cpu_load_info = std::mem::zeroed();
             let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
-            let kr = libc::host_statistics64(
+            let kr = libc::host_statistics(
                 self.host,
                 libc::HOST_CPU_LOAD_INFO,
                 &mut info as *mut _ as *mut _,

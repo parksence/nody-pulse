@@ -135,11 +135,16 @@ mod tests {
     #[test]
     fn samples_this_machine() {
         let mut s = Sampler::new();
-        let end = std::time::Instant::now() + std::time::Duration::from_millis(300);
-        while std::time::Instant::now() < end {
-            std::hint::spin_loop();
+        // macOS의 HOST_CPU_LOAD_INFO 카운터는 커널 틱 주기에 따라 최대 ~1초 뒤에 갱신될 수 있다.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut hw = s.sample();
+        while hw.cpu_pct == 0 && std::time::Instant::now() < deadline {
+            let step = std::time::Instant::now() + std::time::Duration::from_millis(100);
+            while std::time::Instant::now() < step {
+                std::hint::spin_loop();
+            }
+            hw = s.sample();
         }
-        let hw = s.sample();
         println!("{hw:?}");
         assert!(hw.cpu_pct > 0);
         assert!(hw.ram_total_mb > 512 && hw.ram_used_mb > 0 && hw.ram_used_mb < hw.ram_total_mb);
