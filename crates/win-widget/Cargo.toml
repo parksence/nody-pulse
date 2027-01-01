@@ -2,6 +2,7 @@
 name = "nody-pulse"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "nody-pulse"
@@ -15,6 +16,7 @@ ureq.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+    "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -22,6 +24,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",

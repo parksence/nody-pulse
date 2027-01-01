@@ -70,7 +70,7 @@ impl Default for HwSnapshot {
     fn default() -> Self {
         Self {
             cpu_pct: 0,
-            cpu_sub: "Win32 PDH".to_string(),
+            cpu_sub: "Win32".to_string(),
             ram_pct: 0,
             ram_used_mb: 0,
             ram_total_mb: 0,

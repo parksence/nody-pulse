@@ -3,3 +3,5 @@
 **/*.rs.bk
 nody-pulse.toml
 .DS_Store
+__pycache__/
+/smoke

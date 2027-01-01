@@ -3,8 +3,12 @@ use nody_pulse_core::model::{HwSnapshot, NodeSnapshot};
 use serde::Deserialize;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 struct AgentState {
     ollama_url: String,
@@ -20,7 +24,7 @@ struct LoadBody {
 }
 
 fn main() {
-    let bind = std::env::var("NODY_PULSE_BIND").unwrap_or_else(|_| "0.0.0.0:19434".to_string());
+    let bind = std::env::var("NODY_PULSE_BIND").unwrap_or_else(|_| "127.0.0.1:19434".to_string());
     let ollama_url = std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string());
     let lm_studio_url = std::env::var("LM_STUDIO_URL").unwrap_or_else(|_| "http://127.0.0.1:1234".to_string());
     let node_name = std::env::var("NODY_PULSE_NAME").unwrap_or_else(|_| default_node_name());
@@ -44,7 +48,7 @@ fn main() {
 
 fn default_node_name() -> String {
     if cfg!(target_os = "macos") {
-        "M4 Mac mini".to_string()
+        "Mac".to_string()
     } else if cfg!(target_os = "windows") {
         "Windows Node".to_string()
     } else {
@@ -53,12 +57,8 @@ fn default_node_name() -> String {
 }
 
 fn handle_conn(mut stream: TcpStream, st: &AgentState) {
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf) else { return };
-    if n == 0 {
-        return;
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let Some(req) = read_request(&mut stream) else { return };
     let first_line = req.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
@@ -104,6 +104,33 @@ fn handle_conn(mut stream: TcpStream, st: &AgentState) {
             write_json(&mut stream, 200, r#"{"ok":true}"#);
         }
         _ => write_json(&mut stream, 404, r#"{"error":"not found"}"#),
+    }
+}
+
+/// 헤더와 본문이 다른 TCP 패킷으로 나뉘어 와도 Content-Length만큼 모두 읽는다.
+fn read_request(stream: &mut impl Read) -> Option<String> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(head_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&data[..head_end]);
+            let body_len = head
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if data.len() - (head_end + 4) >= body_len {
+                return Some(String::from_utf8_lossy(&data).into_owned());
+            }
+        }
+        if data.len() > MAX_REQUEST_BYTES {
+            return None;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+        }
     }
 }
 
@@ -232,6 +259,8 @@ fn read_macos_used_mem_mb(total_mb: u64) -> u64 {
     used.min(total_mb)
 }
 
+/// CPU 순간 사용률이 아니라 1분 load average를 코어 수로 나눈 근삿값이다.
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn read_unix_load_pct(cores: usize) -> u8 {
     #[cfg(unix)]
     {
@@ -249,4 +278,39 @@ fn read_unix_load_pct(cores: usize) -> u8 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 한 번에 한 조각씩만 돌려주는 가짜 소켓.
+    struct Chunks(Vec<&'static [u8]>);
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let c = self.0.remove(0);
+            buf[..c.len()].copy_from_slice(c);
+            Ok(c.len())
+        }
+    }
+
+    #[test]
+    fn reads_body_split_from_headers() {
+        let mut s = Chunks(vec![
+            b"POST /llm/load HTTP/1.1\r\nContent-Length: 13\r\n\r\n",
+            b"{\"model\":",
+            b"\"a\"}",
+        ]);
+        assert!(read_request(&mut s).unwrap().ends_with("{\"model\":\"a\"}"));
+    }
+
+    #[test]
+    fn rejects_truncated_body() {
+        let mut s = Chunks(vec![b"POST / HTTP/1.1\r\nContent-Length: 99\r\n\r\n", b"{}"]);
+        assert!(read_request(&mut s).is_none());
+    }
 }

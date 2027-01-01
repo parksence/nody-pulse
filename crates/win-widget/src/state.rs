@@ -28,6 +28,15 @@ pub struct SharedSnapshots {
     pub has_remote: bool,
 }
 
+impl SharedSnapshots {
+    pub fn node(&self, which: ActiveNode) -> &NodeSnapshot {
+        match which {
+            ActiveNode::Local => &self.local,
+            ActiveNode::Remote => self.remote.as_ref().unwrap_or(&self.local),
+        }
+    }
+}
+
 pub struct AppShared {
     pub config: AppConfig,
     pub snapshots: RwLock<SharedSnapshots>,

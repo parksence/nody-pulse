@@ -2,7 +2,7 @@
 
 use crate::state::{ActiveNode, SharedSnapshots};
 use nody_pulse_core::model::{LlmState, NodeSnapshot};
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -88,7 +88,6 @@ pub fn window_size_for(compact: bool, has_remote: bool, menu_open: bool, install
 
 pub struct PulseRenderer {
     d2d: ID2D1Factory,
-    dwrite: IDWriteFactory,
     rt: Option<ID2D1HwndRenderTarget>,
     fmt_title: IDWriteTextFormat,
     fmt_label: IDWriteTextFormat,
@@ -163,7 +162,6 @@ impl PulseRenderer {
 
             Ok(Self {
                 d2d,
-                dwrite,
                 rt: None,
                 fmt_title,
                 fmt_label,
@@ -234,10 +232,7 @@ impl PulseRenderer {
         let w = width as f32;
         let h = height as f32;
 
-        let node: &NodeSnapshot = match flags.active_node {
-            ActiveNode::Local => &snaps.local,
-            ActiveNode::Remote => snaps.remote.as_ref().unwrap_or(&snaps.local),
-        };
+        let node: &NodeSnapshot = snaps.node(flags.active_node);
 
         unsafe {
             rt.BeginDraw();
@@ -580,6 +575,6 @@ unsafe fn draw_text(
         &r,
         brush,
         D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        windows::Win32::Graphics::Direct2D::D2D1_MEASURING_MODE_NATURAL,
+        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
     );
 }

@@ -91,19 +91,10 @@ impl LlmClient {
 
     pub fn poll_lm_studio(&self, base_url: &str, vram_total_mb: u64) -> Option<LlmSnapshot> {
         let base = base_url.trim_end_matches('/');
-        let resp = self.agent.get(&format!("{base}/v1/models")).call().ok()?;
-        let body: OpenAiModelsResponse = resp.into_json().ok()?;
-        let installed: Vec<InstalledModel> = body
-            .data
-            .iter()
-            .map(|m| InstalledModel {
-                name: m.id.clone(),
-                size_bytes: 0,
-                quant: "GGUF".to_string(),
-                provider: "LM Studio".to_string(),
-            })
-            .collect();
-        let active_model = installed.first().map(|m| m.name.clone());
+        // /v1/models는 로드되지 않은 모델까지 돌려주므로 상태가 들어 있는 네이티브 API를 쓴다.
+        let resp = self.agent.get(&format!("{base}/api/v0/models")).call().ok()?;
+        let body: LmStudioModelsResponse = resp.into_json().ok()?;
+        let (installed, active_model) = parse_lm_studio_models(body);
         let state = if active_model.is_some() {
             LlmState::Loaded
         } else {
@@ -201,14 +192,35 @@ struct OllamaTagDetails {
 }
 
 #[derive(Debug, Deserialize)]
-struct OpenAiModelsResponse {
+struct LmStudioModelsResponse {
     #[serde(default)]
-    data: Vec<OpenAiModelItem>,
+    data: Vec<LmStudioModel>,
 }
 
 #[derive(Debug, Deserialize)]
-struct OpenAiModelItem {
+struct LmStudioModel {
     id: String,
+    state: Option<String>,
+    quantization: Option<String>,
+}
+
+fn parse_lm_studio_models(resp: LmStudioModelsResponse) -> (Vec<InstalledModel>, Option<String>) {
+    let active = resp
+        .data
+        .iter()
+        .find(|m| m.state.as_deref() == Some("loaded"))
+        .map(|m| m.id.clone());
+    let installed = resp
+        .data
+        .into_iter()
+        .map(|m| InstalledModel {
+            name: m.id,
+            size_bytes: 0,
+            quant: m.quantization.unwrap_or_else(|| "LOCAL".to_string()),
+            provider: "LM Studio".to_string(),
+        })
+        .collect();
+    (installed, active)
 }
 
 fn parse_ollama_tags(resp: OllamaTagsResponse) -> Vec<InstalledModel> {
@@ -260,6 +272,17 @@ mod tests {
         assert_eq!(list[0].name, "gemma3:12b");
         assert_eq!(list[1].quant, "Q4_K_M");
         assert_eq!(list[1].size_gb_str(), "9.2 GB");
+    }
+
+    #[test]
+    fn lm_studio_active_model_is_the_loaded_one() {
+        let raw = r#"{"data": [
+            {"id": "gemma-3-12b", "state": "not-loaded", "quantization": "Q4_K_M"},
+            {"id": "qwen3-8b", "state": "loaded", "quantization": "4bit"}
+        ]}"#;
+        let (installed, active) = parse_lm_studio_models(serde_json::from_str(raw).unwrap());
+        assert_eq!(installed.len(), 2);
+        assert_eq!(active.as_deref(), Some("qwen3-8b"));
     }
 
     #[test]

@@ -167,7 +167,7 @@ impl WinTelemetry {
         let gpu_backend = if self.nvml.is_some() {
             "NVML direct".to_string()
         } else {
-            "PDH direct".to_string()
+            "NVML 없음".to_string()
         };
 
         let hw = HwSnapshot {

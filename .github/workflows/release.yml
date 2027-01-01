@@ -12,6 +12,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -29,6 +30,19 @@ jobs:
           Get-Item target/release/nody-pulse.exe, target/release/nody-pulse-agent.exe |
             Select-Object Name, @{Name="SizeKB";Expression={[math]::Round($_.Length/1KB,1)}} |
             Format-Table -AutoSize
+
+      - name: Smoke test the widget on a real desktop
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          pip install --quiet pillow
+          python scripts/smoke_windows.py target/release/nody-pulse.exe smoke
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-screenshots
+          path: smoke
 
       - uses: actions/upload-artifact@v4
         with:

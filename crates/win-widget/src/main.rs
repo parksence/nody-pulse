@@ -63,12 +63,12 @@ mod win_app {
         DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
         GetWindowLongW, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
         SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongW,
-        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS,
+        SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS,
         CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
         IDI_APPLICATION, LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
-        SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
+        SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
         TPM_RIGHTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP,
         WM_SIZE, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
@@ -97,6 +97,14 @@ mod win_app {
 
     thread_local! {
         static APP: RefCell<Option<WindowState>> = const { RefCell::new(None) };
+    }
+
+    /// 창 상태를 잠깐 빌려 읽고 쓴다.
+    ///
+    /// `SetWindowPos`·`TrackPopupMenu`처럼 메시지를 동기로 다시 보내는 Win32 호출은
+    /// `wnd_proc`에 재진입하므로, 반드시 이 클로저 밖에서 불러야 한다.
+    fn with_app<R>(f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
+        APP.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
     }
 
     pub fn run() -> windows::core::Result<()> {
@@ -207,6 +215,7 @@ mod win_app {
             });
 
             // 백그라운드 수집 + 모델 제어 스레드 시작
+            let _ = shared.cmd_tx.send(WorkerCommand::ForceRefresh);
             let worker_shared = Arc::clone(&shared);
             let hwnd_raw = hwnd.0 as isize;
             std::thread::spawn(move || background_worker(worker_shared, cmd_rx, hwnd_raw));
@@ -237,8 +246,11 @@ mod win_app {
             .timeout_read(Duration::from_millis(800))
             .build();
 
-        let mut last_llm_poll = Instant::now() - Duration::from_secs(60);
-        let mut last_remote_poll = Instant::now() - Duration::from_secs(60);
+        let mut last_llm_poll: Option<Instant> = None;
+        let mut last_remote_poll: Option<Instant> = None;
+        let is_due = |last: Option<Instant>, delay_ms: u64| {
+            last.map_or(true, |t| t.elapsed() >= Duration::from_millis(delay_ms))
+        };
 
         loop {
             let poll_ms = if shared.is_locked() {
@@ -286,9 +298,9 @@ mod win_app {
             let vram_total = hw.vram_total_mb.unwrap_or(0);
 
             let should_poll_llm =
-                force_llm || last_llm_poll.elapsed().as_millis() as u64 >= ollama_backoff.next_delay_ms();
+                force_llm || is_due(last_llm_poll, ollama_backoff.next_delay_ms());
             let new_llm = if should_poll_llm {
-                last_llm_poll = Instant::now();
+                last_llm_poll = Some(Instant::now());
                 let snap = llm.poll_local(&shared.config.ollama_url, &shared.config.lm_studio_url, vram_total);
                 if snap.state == LlmState::Offline {
                     ollama_backoff.on_failure();
@@ -303,10 +315,9 @@ mod win_app {
             // 원격 M4 Mac mini 에이전트 조회 (설정된 경우만)
             let new_remote = if let Some(remote_url) = shared.config.remote_agent_url.as_deref() {
                 if !remote_url.trim().is_empty()
-                    && (force_llm
-                        || last_remote_poll.elapsed().as_millis() as u64 >= remote_backoff.next_delay_ms())
+                    && (force_llm || is_due(last_remote_poll, remote_backoff.next_delay_ms()))
                 {
-                    last_remote_poll = Instant::now();
+                    last_remote_poll = Some(Instant::now());
                     let t0 = Instant::now();
                     let url = format!("{}/metrics", remote_url.trim_end_matches('/'));
                     match remote_agent.get(&url).call() {
@@ -386,7 +397,13 @@ mod win_app {
         let current_model = if let Ok(mut guard) = shared.snapshots.write() {
             let target = match node {
                 ActiveNode::Local => &mut guard.local,
-                ActiveNode::Remote => guard.remote.as_mut().unwrap_or(&mut guard.local),
+                ActiveNode::Remote => {
+                    if let Some(ref mut r) = guard.remote {
+                        r
+                    } else {
+                        &mut guard.local
+                    }
+                }
             };
             let prev = target.llm.active_model.clone();
             target.llm.state = LlmState::Loading;
@@ -468,21 +485,19 @@ mod win_app {
         }
     }
 
-    fn resize_widget(hwnd: HWND, st: &WindowState) {
-        let (has_remote, installed_len) = st
-            .shared
-            .snapshots
-            .read()
-            .map(|s| {
-                let n = match st.flags.active_node {
-                    ActiveNode::Local => &s.local,
-                    ActiveNode::Remote => s.remote.as_ref().unwrap_or(&s.local),
-                };
-                (s.has_remote, n.llm.installed.len())
-            })
-            .unwrap_or((false, 0));
-        let (w, h) = window_size_for(st.flags.compact, has_remote, st.flags.model_menu_open, installed_len);
-        let z_order = if st.flags.pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    fn resize_widget(hwnd: HWND) {
+        let Some((w, h, z_order)) = with_app(|st| {
+            let (has_remote, installed_len) = st
+                .shared
+                .snapshots
+                .read()
+                .map(|s| (s.has_remote, s.node(st.flags.active_node).llm.installed.len()))
+                .unwrap_or((false, 0));
+            let (w, h) = window_size_for(st.flags.compact, has_remote, st.flags.model_menu_open, installed_len);
+            (w, h, if st.flags.pinned { HWND_TOPMOST } else { HWND_NOTOPMOST })
+        }) else {
+            return;
+        };
         unsafe {
             let _ = SetWindowPos(hwnd, z_order, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE);
             let _ = InvalidateRect(hwnd, None, false);
@@ -503,22 +518,88 @@ mod win_app {
         }
     }
 
-    fn toggle_visibility(hwnd: HWND, st: &WindowState) {
-        let currently = st.shared.is_visible();
+    fn toggle_visibility(hwnd: HWND) {
+        let Some((shared, pinned)) = with_app(|st| (Arc::clone(&st.shared), st.flags.pinned)) else {
+            return;
+        };
         unsafe {
-            if currently {
+            if shared.is_visible() {
+                shared.visible.store(false, Ordering::Relaxed);
                 let _ = ShowWindow(hwnd, SW_HIDE);
-                st.shared.visible.store(false, Ordering::Relaxed);
-                // 트레이 최소화 시 미사용 메모리 페이지 즉시 반환!
+                // 숨길 때 당장 쓰지 않는 메모리 페이지를 OS에 돌려준다.
                 let _ = EmptyWorkingSet(GetCurrentProcess());
             } else {
-                let z = if st.flags.pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
-                let _ = SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_SHOWWINDOW);
-                let _ = ShowWindow(hwnd, SW_SHOW);
+                shared.visible.store(true, Ordering::Relaxed);
+                let z = if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                let _ = SetWindowPos(hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
                 let _ = SetForegroundWindow(hwnd);
-                st.shared.visible.store(true, Ordering::Relaxed);
-                let _ = st.shared.cmd_tx.send(WorkerCommand::ForceRefresh);
+                let _ = shared.cmd_tx.send(WorkerCommand::ForceRefresh);
                 let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+    }
+
+    /// 위젯 클릭과 트레이 메뉴가 함께 쓰는 단일 동작 처리기.
+    fn apply_action(hwnd: HWND, action: HitAction) {
+        match action {
+            HitAction::DragHeader => unsafe {
+                let _ = ReleaseCapture();
+                let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+            },
+            HitAction::HideToTray => {
+                with_app(|st| st.flags.model_menu_open = false);
+                resize_widget(hwnd);
+                toggle_visibility(hwnd);
+            }
+            HitAction::ToggleLock => {
+                if let Some(locked) = with_app(|st| {
+                    st.flags.locked = !st.flags.locked;
+                    st.flags.locked
+                }) {
+                    set_click_through(hwnd, locked);
+                }
+            }
+            HitAction::ToggleCompact => {
+                with_app(|st| {
+                    st.flags.compact = !st.flags.compact;
+                    st.flags.model_menu_open = false;
+                });
+                resize_widget(hwnd);
+            }
+            HitAction::TogglePin => {
+                with_app(|st| st.flags.pinned = !st.flags.pinned);
+                resize_widget(hwnd);
+            }
+            HitAction::SelectNode(n) => {
+                with_app(|st| {
+                    st.flags.active_node = n;
+                    st.flags.model_menu_open = false;
+                });
+                resize_widget(hwnd);
+            }
+            HitAction::ToggleModelMenu => {
+                with_app(|st| st.flags.model_menu_open = !st.flags.model_menu_open);
+                resize_widget(hwnd);
+            }
+            HitAction::PickModel(model) => {
+                with_app(|st| {
+                    st.flags.model_menu_open = false;
+                    let node = st.flags.active_node;
+                    let _ = st.shared.cmd_tx.send(WorkerCommand::LoadModel { node, model });
+                });
+                resize_widget(hwnd);
+            }
+            HitAction::UnloadModel => {
+                with_app(|st| {
+                    let node = st.flags.active_node;
+                    let _ = st.shared.cmd_tx.send(WorkerCommand::UnloadModel { node });
+                });
+            }
+            HitAction::ToggleOllama => {
+                with_app(|st| {
+                    let node = st.flags.active_node;
+                    let _ = st.shared.cmd_tx.send(WorkerCommand::ToggleOllama { node });
+                });
             }
         }
     }
@@ -561,69 +642,51 @@ mod win_app {
 
     fn write_wide_buf(buf: &mut [u16], text: &str) {
         buf.fill(0);
-        for (dst, src) in buf.iter_mut().zip(text.encode_utf16().take(buf.len().saturating_sub(1))) {
+        let max_len = buf.len().saturating_sub(1);
+        for (dst, src) in buf.iter_mut().zip(text.encode_utf16().take(max_len)) {
             *dst = src;
         }
     }
 
-    unsafe fn show_tray_menu(hwnd: HWND, st: &mut WindowState) {
+    unsafe fn show_tray_menu(hwnd: HWND) {
+        // 메뉴가 떠 있는 동안에도 wnd_proc가 돌기 때문에 필요한 값만 복사하고 바로 놓는다.
+        let Some((visible, flags, models, active)) = with_app(|st| {
+            let (models, active) = st
+                .shared
+                .snapshots
+                .read()
+                .map(|s| {
+                    let llm = &s.node(st.flags.active_node).llm;
+                    (llm.installed.iter().take(16).cloned().collect::<Vec<_>>(), llm.active_model.clone())
+                })
+                .unwrap_or_default();
+            st.tray_models = models.iter().map(|m| m.name.clone()).collect();
+            (st.shared.is_visible(), st.flags.clone(), models, active)
+        }) else {
+            return;
+        };
+        let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+
         let Ok(menu) = CreatePopupMenu() else { return };
-        let vis_lbl = if st.shared.is_visible() {
+        let vis_lbl = if visible {
             w!("위젯 숨기기 (Win+Shift+L)")
         } else {
             w!("위젯 보이기 (Win+Shift+L)")
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VIS, vis_lbl);
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if st.flags.compact { MF_CHECKED } else { windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(0) },
-            CMD_TOGGLE_COMPACT,
-            w!("미니 위젯 모드"),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if st.flags.pinned { MF_CHECKED } else { windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(0) },
-            CMD_TOGGLE_PIN,
-            w!("항상 위 고정 (Pin)"),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING | if st.flags.locked { MF_CHECKED } else { windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(0) },
-            CMD_TOGGLE_LOCK,
-            w!("클릭 통과 잠금 (Lock)"),
-        );
+        let _ = AppendMenuW(menu, checked(flags.compact), CMD_TOGGLE_COMPACT, w!("미니 위젯 모드"));
+        let _ = AppendMenuW(menu, checked(flags.pinned), CMD_TOGGLE_PIN, w!("항상 위 고정 (Pin)"));
+        let _ = AppendMenuW(menu, checked(flags.locked), CMD_TOGGLE_LOCK, w!("클릭 통과 잠금 (Lock)"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        // 트레이에서 바로 모델 변경 서브메뉴!
-        st.tray_models.clear();
         if let Ok(sub) = CreatePopupMenu() {
-            let (installed, active_name) = st
-                .shared
-                .snapshots
-                .read()
-                .map(|s| {
-                    let n = match st.flags.active_node {
-                        ActiveNode::Local => &s.local,
-                        ActiveNode::Remote => s.remote.as_ref().unwrap_or(&s.local),
-                    };
-                    (n.llm.installed.clone(), n.llm.active_model.clone())
-                })
-                .unwrap_or_default();
-
-            if installed.is_empty() {
+            if models.is_empty() {
                 let _ = AppendMenuW(sub, MF_STRING, 0, w!("(설치된 모델 없음)"));
-            } else {
-                for (i, m) in installed.iter().take(16).enumerate() {
-                    st.tray_models.push(m.name.clone());
-                    let label = format!("{} ({})\0", m.name, m.size_gb_str());
-                    let wide: Vec<u16> = label.encode_utf16().collect();
-                    let checked = if active_name.as_deref() == Some(m.name.as_str()) {
-                        MF_CHECKED
-                    } else {
-                        windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS(0)
-                    };
-                    let _ = AppendMenuW(sub, MF_STRING | checked, CMD_MODEL_BASE + i, PCWSTR(wide.as_ptr()));
-                }
+            }
+            for (i, m) in models.iter().enumerate() {
+                let wide: Vec<u16> = format!("{} ({})\0", m.name, m.size_gb_str()).encode_utf16().collect();
+                let is_active = active.as_deref() == Some(m.name.as_str());
+                let _ = AppendMenuW(sub, checked(is_active), CMD_MODEL_BASE + i, PCWSTR(wide.as_ptr()));
             }
             let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("설치된 모델 변경"));
         }
@@ -649,256 +712,140 @@ mod win_app {
     ) -> LRESULT {
         match msg {
             WM_PAINT => {
-                APP.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let mut rc = RECT::default();
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let w = (rc.right - rc.left).max(1) as u32;
-                        let h = (rc.bottom - rc.top).max(1) as u32;
-                        if let Ok(snaps) = st.shared.snapshots.read() {
-                            let _ = st.renderer.paint(hwnd, w, h, &snaps, &st.flags);
-                        }
+                let (w, h) = client_size(hwnd);
+                with_app(|st| {
+                    if let Ok(snaps) = st.shared.snapshots.read() {
+                        let _ = st.renderer.paint(hwnd, w, h, &snaps, &st.flags);
                     }
                 });
                 let _ = ValidateRect(hwnd, None);
                 LRESULT(0)
             }
             WM_SIZE | WM_DISPLAYCHANGE => {
-                APP.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let mut rc = RECT::default();
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let _ = st.renderer.ensure_target(
-                            hwnd,
-                            (rc.right - rc.left).max(1) as u32,
-                            (rc.bottom - rc.top).max(1) as u32,
-                        );
-                    }
-                });
+                // 렌더 타깃 크기는 다음 WM_PAINT에서 맞춘다.
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
             WM_APP_REFRESH => {
-                APP.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref() {
-                        if let Ok(snaps) = st.shared.snapshots.read() {
-                            update_tray_tip(hwnd, &snaps.local.tray_tooltip());
-                        }
-                        if st.shared.is_visible() {
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
-                    }
+                let info = with_app(|st| {
+                    let tip = st.shared.snapshots.read().ok().map(|s| s.local.tray_tooltip());
+                    (tip, st.shared.is_visible())
                 });
+                if let Some((tip, visible)) = info {
+                    if let Some(tip) = tip {
+                        update_tray_tip(hwnd, &tip);
+                    }
+                    if visible {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
                 LRESULT(0)
             }
             WM_HOTKEY => {
                 if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
-                    APP.with(|cell| {
-                        if let Some(st) = cell.borrow().as_ref() {
-                            toggle_visibility(hwnd, st);
-                        }
-                    });
+                    toggle_visibility(hwnd);
                 }
                 LRESULT(0)
             }
             WM_WTSSESSION_CHANGE => {
                 let code = wparam.0 as u32;
-                APP.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref() {
-                        if code == WTS_SESSION_LOCK {
-                            st.shared.session_locked.store(true, Ordering::Relaxed);
-                        } else if code == WTS_SESSION_UNLOCK {
-                            st.shared.session_locked.store(false, Ordering::Relaxed);
-                            let _ = st.shared.cmd_tx.send(WorkerCommand::ForceRefresh);
-                        }
+                with_app(|st| {
+                    if code == WTS_SESSION_LOCK {
+                        st.shared.session_locked.store(true, Ordering::Relaxed);
+                    } else if code == WTS_SESSION_UNLOCK {
+                        st.shared.session_locked.store(false, Ordering::Relaxed);
+                        let _ = st.shared.cmd_tx.send(WorkerCommand::ForceRefresh);
                     }
                 });
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                APP.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let prev = st.renderer.hit_test(st.flags.hover_x, st.flags.hover_y);
-                        let next = st.renderer.hit_test(x, y);
-                        st.flags.hover_x = x;
-                        st.flags.hover_y = y;
-                        if prev != next {
-                            let _ = InvalidateRect(hwnd, None, false);
-                        }
-                    }
+                let (x, y) = mouse_pos(lparam);
+                let hover_changed = with_app(|st| {
+                    let prev = st.renderer.hit_test(st.flags.hover_x, st.flags.hover_y);
+                    st.flags.hover_x = x;
+                    st.flags.hover_y = y;
+                    prev != st.renderer.hit_test(x, y)
                 });
-                LRESULT(0)
-            }
-            WM_LBUTTONDBLCLK => {
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                if y <= 38.0 {
-                    APP.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            st.flags.compact = !st.flags.compact;
-                            st.flags.model_menu_open = false;
-                            resize_widget(hwnd, st);
-                        }
-                    });
+                if hover_changed == Some(true) {
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
-                let x = (lparam.0 & 0xFFFF) as i16 as f32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let mut start_drag = false;
-                APP.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        match st.renderer.hit_test(x, y) {
-                            Some(HitAction::DragHeader) => start_drag = true,
-                            Some(HitAction::ToggleCompact) => {
-                                st.flags.compact = !st.flags.compact;
-                                st.flags.model_menu_open = false;
-                                resize_widget(hwnd, st);
-                            }
-                            Some(HitAction::TogglePin) => {
-                                st.flags.pinned = !st.flags.pinned;
-                                resize_widget(hwnd, st);
-                            }
-                            Some(HitAction::ToggleLock) => {
-                                st.flags.locked = !st.flags.locked;
-                                set_click_through(hwnd, st.flags.locked);
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
-                            Some(HitAction::HideToTray) => {
-                                st.flags.model_menu_open = false;
-                                toggle_visibility(hwnd, st);
-                            }
-                            Some(HitAction::SelectNode(n)) => {
-                                st.flags.active_node = n;
-                                st.flags.model_menu_open = false;
-                                resize_widget(hwnd, st);
-                            }
-                            Some(HitAction::ToggleModelMenu) => {
-                                st.flags.model_menu_open = !st.flags.model_menu_open;
-                                resize_widget(hwnd, st);
-                            }
-                            Some(HitAction::PickModel(model)) => {
-                                st.flags.model_menu_open = false;
-                                resize_widget(hwnd, st);
-                                let _ = st.shared.cmd_tx.send(WorkerCommand::LoadModel {
-                                    node: st.flags.active_node,
-                                    model,
-                                });
-                            }
-                            Some(HitAction::UnloadModel) => {
-                                let _ = st.shared.cmd_tx.send(WorkerCommand::UnloadModel {
-                                    node: st.flags.active_node,
-                                });
-                            }
-                            Some(HitAction::ToggleOllama) => {
-                                let _ = st.shared.cmd_tx.send(WorkerCommand::ToggleOllama {
-                                    node: st.flags.active_node,
-                                });
-                            }
-                            None => {
-                                if st.flags.model_menu_open {
-                                    st.flags.model_menu_open = false;
-                                    resize_widget(hwnd, st);
-                                } else {
-                                    start_drag = true;
-                                }
-                            }
+            WM_LBUTTONDBLCLK | WM_LBUTTONDOWN => {
+                let (x, y) = mouse_pos(lparam);
+                let action = with_app(|st| {
+                    st.renderer.hit_test(x, y).unwrap_or(if st.flags.model_menu_open {
+                        HitAction::ToggleModelMenu
+                    } else {
+                        HitAction::DragHeader
+                    })
+                });
+                match action {
+                    Some(HitAction::DragHeader) if msg == WM_LBUTTONDBLCLK => {
+                        if y <= 38.0 {
+                            apply_action(hwnd, HitAction::ToggleCompact);
                         }
                     }
-                });
-                if start_drag {
-                    let _ = ReleaseCapture();
-                    let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                    Some(action) => apply_action(hwnd, action),
+                    None => {}
                 }
                 LRESULT(0)
             }
+            WM_NCLBUTTONDBLCLK => LRESULT(0),
             WM_RBUTTONUP => {
-                APP.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        show_tray_menu(hwnd, st);
-                    }
-                });
+                show_tray_menu(hwnd);
                 LRESULT(0)
             }
             WM_APP_TRAY => {
-                let ev = (lparam.0 & 0xFFFF) as u32;
-                if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONDOWN {
-                    APP.with(|cell| {
-                        if let Some(st) = cell.borrow().as_ref() {
-                            toggle_visibility(hwnd, st);
-                        }
-                    });
-                } else if ev == WM_RBUTTONUP {
-                    APP.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            show_tray_menu(hwnd, st);
-                        }
-                    });
+                match (lparam.0 & 0xFFFF) as u32 {
+                    WM_LBUTTONDOWN => toggle_visibility(hwnd),
+                    WM_RBUTTONUP => show_tray_menu(hwnd),
+                    _ => {}
                 }
                 LRESULT(0)
             }
             WM_COMMAND => {
-                let id = wparam.0 & 0xFFFF;
-                APP.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        match id {
-                            CMD_TOGGLE_VIS => toggle_visibility(hwnd, st),
-                            CMD_TOGGLE_COMPACT => {
-                                st.flags.compact = !st.flags.compact;
-                                st.flags.model_menu_open = false;
-                                resize_widget(hwnd, st);
-                            }
-                            CMD_TOGGLE_PIN => {
-                                st.flags.pinned = !st.flags.pinned;
-                                resize_widget(hwnd, st);
-                            }
-                            CMD_TOGGLE_LOCK => {
-                                st.flags.locked = !st.flags.locked;
-                                set_click_through(hwnd, st.flags.locked);
-                                let _ = InvalidateRect(hwnd, None, false);
-                            }
-                            CMD_UNLOAD_LLM => {
-                                let _ = st.shared.cmd_tx.send(WorkerCommand::UnloadModel {
-                                    node: st.flags.active_node,
-                                });
-                            }
-                            CMD_TOGGLE_OLLAMA => {
-                                let _ = st.shared.cmd_tx.send(WorkerCommand::ToggleOllama {
-                                    node: st.flags.active_node,
-                                });
-                            }
-                            CMD_OPEN_CONFIG => {
-                                let path = AppConfig::default_path();
-                                let _ = Command::new("notepad.exe").arg(path).spawn();
-                            }
-                            CMD_QUIT => {
-                                let _ = DestroyWindow(hwnd);
-                            }
-                            n if n >= CMD_MODEL_BASE => {
-                                let idx = n - CMD_MODEL_BASE;
-                                if let Some(model) = st.tray_models.get(idx).cloned() {
-                                    let _ = st.shared.cmd_tx.send(WorkerCommand::LoadModel {
-                                        node: st.flags.active_node,
-                                        model,
-                                    });
-                                }
-                            }
-                            _ => {}
+                match wparam.0 & 0xFFFF {
+                    CMD_TOGGLE_VIS => toggle_visibility(hwnd),
+                    CMD_TOGGLE_COMPACT => apply_action(hwnd, HitAction::ToggleCompact),
+                    CMD_TOGGLE_PIN => apply_action(hwnd, HitAction::TogglePin),
+                    CMD_TOGGLE_LOCK => apply_action(hwnd, HitAction::ToggleLock),
+                    CMD_UNLOAD_LLM => apply_action(hwnd, HitAction::UnloadModel),
+                    CMD_TOGGLE_OLLAMA => apply_action(hwnd, HitAction::ToggleOllama),
+                    CMD_OPEN_CONFIG => {
+                        let _ = Command::new("notepad.exe").arg(AppConfig::default_path()).spawn();
+                    }
+                    CMD_QUIT => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    n if n >= CMD_MODEL_BASE => {
+                        let model = with_app(|st| st.tray_models.get(n - CMD_MODEL_BASE).cloned()).flatten();
+                        if let Some(model) = model {
+                            apply_action(hwnd, HitAction::PickModel(model));
                         }
                     }
-                });
+                    _ => {}
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            _ => {
-                let _ = size_of::<CREATESTRUCTW>();
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+
+    unsafe fn client_size(hwnd: HWND) -> (u32, u32) {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32)
+    }
+
+    fn mouse_pos(lparam: LPARAM) -> (f32, f32) {
+        let x = (lparam.0 & 0xFFFF) as i16 as f32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        (x, y)
     }
 }

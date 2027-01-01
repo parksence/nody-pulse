@@ -56,10 +56,12 @@ impl AppConfig {
     }
 
     pub fn load_or_create(path: &Path) -> Self {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(cfg) = toml::from_str::<AppConfig>(&raw) {
-                return cfg;
-            }
+        if path.exists() {
+            // 오타가 있어도 사용자가 적어 둔 파일은 덮어쓰지 않고 이번 실행만 기본값을 쓴다.
+            return fs::read_to_string(path)
+                .ok()
+                .and_then(|raw| toml::from_str(raw.trim_start_matches('\u{feff}')).ok())
+                .unwrap_or_default();
         }
         let cfg = AppConfig::default();
         if let Ok(rendered) = toml::to_string_pretty(&cfg) {
@@ -82,5 +84,16 @@ mod tests {
         assert_eq!(parsed.ollama_url, "http://127.0.0.1:11434");
         assert!(parsed.auto_swap_unload);
         assert_eq!(parsed.hw_poll_visible_ms, 2000);
+    }
+
+    #[test]
+    fn broken_config_is_kept_on_disk() {
+        let path = std::env::temp_dir().join(format!("nody-pulse-test-{}.toml", std::process::id()));
+        fs::write(&path, "remote_agent_url = \"http://oops").unwrap();
+        let cfg = AppConfig::load_or_create(&path);
+        let on_disk = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(cfg.remote_agent_url, None);
+        assert_eq!(on_disk, "remote_agent_url = \"http://oops");
     }
 }

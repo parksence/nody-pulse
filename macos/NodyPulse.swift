@@ -112,7 +112,6 @@ final class PulseStore: ObservableObject {
     @Published var modelMenuOpen = false
 
     let ollamaUrl: String
-    let lmStudioUrl: String
     private let telemetry = MacTelemetry()
     private let session: URLSession
     private var timer: Timer?
@@ -122,7 +121,6 @@ final class PulseStore: ObservableObject {
 
     init() {
         self.ollamaUrl = ProcessInfo.processInfo.environment["OLLAMA_URL"] ?? "http://127.0.0.1:11434"
-        self.lmStudioUrl = ProcessInfo.processInfo.environment["LM_STUDIO_URL"] ?? "http://127.0.0.1:1234"
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 0.6
         cfg.timeoutIntervalForResource = 2.0
@@ -246,8 +244,18 @@ final class PulseStore: ObservableObject {
     func toggleOllama() {
         if state.llmState == .offline {
             let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            p.arguments = ["ollama", "serve"]
+            // Finder에서 띄운 앱의 PATH에는 Homebrew 경로가 없으므로 설치 위치를 직접 찾는다.
+            let candidates = [
+                "/opt/homebrew/bin/ollama",
+                "/usr/local/bin/ollama",
+                "/Applications/Ollama.app/Contents/Resources/ollama",
+            ]
+            guard let bin = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+                state.ttlText = "Ollama 미설치"
+                return
+            }
+            p.executableURL = URL(fileURLWithPath: bin)
+            p.arguments = ["serve"]
             try? p.run()
         } else {
             let p = Process()
@@ -435,7 +443,7 @@ struct PulseWidgetView: View {
             Text(String(format: "Self: %.1f MB · No WebView", store.state.selfRamMb))
                 .foregroundColor(Color(red: 0.22, green: 0.74, blue: 0.97))
             Spacer()
-            Text("Mach · Metal")
+            Text("Mach · AppKit")
                 .foregroundColor(Color.white.opacity(0.45))
         }
         .font(.system(size: 10, design: .monospaced))

@@ -1,44 +1,66 @@
 # Nody Pulse
 
-WebView(Chromium) 없이 순수 OS 네이티브 API만으로 구현한 초경량 **Windows 11 · macOS 로컬 LLM 및 시스템 모니터링 위젯**입니다.
+로컬 LLM이 켜져 있는지, PC 자원을 얼마나 쓰는지 바탕화면에서 바로 보는 작은 위젯입니다.
+WebView(Chromium) 없이 Windows와 macOS의 네이티브 API로만 그립니다.
 
-## 주요 특징
-- **No WebView (브라우저 엔진 0개)**:
-  - **Windows**: 순수 Rust + Win32 + Direct2D + DirectWrite + DWM Acrylic 네이티브 단일 `.exe`
-  - **macOS**: 순수 Swift + AppKit + SwiftUI (`NSVisualEffectView`) + Mach 커널 직접 호출 네이티브 `.app`
-- **외부 프로세스 생성 0회**:
-  - Windows에서는 `nvidia-smi.exe` 대신 `nvml.dll` C API를 동적 바인딩하고, CPU·RAM은 `GetSystemTimes`·`GlobalMemoryStatusEx`를 직접 호출합니다.
-  - macOS에서는 `host_statistics64`·`task_info` Mach API로 직접 수집합니다.
-- **유휴 CPU 최소화**:
-  - 60fps 렌더링 루프 대신 표시 값이 바뀔 때만 1프레임 다시 그리는 이벤트 기반 리페인트(Dirty-flag)와 화면 잠금(`WTS_SESSION_LOCK`) 시 폴링 일시정지를 적용했습니다.
-  - 트레이 최소화 시 `EmptyWorkingSet`으로 미사용 메모리 페이지를 즉시 반환합니다.
-- **로컬 LLM 모니터링 & 설치된 모델 원클릭 교체**:
-  - Ollama(`:11434`)와 LM Studio(`:1234`)의 현재 로드된 모델·VRAM·잔여 상태와 설치된 모델 목록(`/api/tags`)을 자동 감지합니다.
-  - 위젯 내 `모델 변경 ▾` 드롭다운 또는 작업표시줄 트레이 메뉴에서 기존 모델을 자동 언로드(`keep_alive: 0`)한 뒤 새 모델을 VRAM에 예열 로드할 수 있습니다.
-- **원격 노드(Windows ↔ Mac mini) 통합**:
-  - 초경량 Rust 데몬 `nody-pulse-agent`를 Mac mini 등 원격 장비에 띄우고 `nody-pulse.toml`에 Tailscale 사설 주소를 입력하면 한 위젯에서 두 장비의 상태와 모델을 동시에 제어할 수 있습니다.
+## 기능
 
-## 빠른 실행
+| | Windows 10/11 | macOS |
+|---|---|---|
+| 화면 | Rust + Win32 + Direct2D | Swift + AppKit + SwiftUI |
+| CPU·RAM | `GetSystemTimes` · `GlobalMemoryStatusEx` | `host_statistics` · `host_statistics64` |
+| GPU·VRAM·온도 | NVIDIA만 (`nvml.dll` 직접 호출) | 미지원 |
+| Ollama 상태·모델 교체·언로드 | O | O |
+| LM Studio 상태 | O (보기만, 모델 교체는 미지원) | 미지원 |
+| 원격 노드 보기 | O (`nody-pulse-agent` 필요) | 미지원 |
+
+- 설치된 모델을 목록에서 고르면 지금 올라간 모델을 먼저 내리고(`keep_alive: 0`) 새 모델을 올립니다.
+- Windows 위젯은 표시 값이 바뀔 때만 다시 그리고, 화면을 잠그면 수집을 멈춥니다.
+- LLM 포트가 닫혀 있으면 조회 간격을 최대 20초까지 늘립니다.
+
+## 실행
 
 ### Windows
-1. GitHub Releases 또는 Actions 아티팩트에서 `nody-pulse.exe`를 내려받아 실행합니다(설치 불필요).
-2. 실행 파일과 같은 폴더에 자동 생성되는 `nody-pulse.toml`에서 Ollama 주소나 원격 에이전트 주소를 조정할 수 있습니다.
-3. 어디서든 `Win + Shift + L`로 위젯을 0.02초 만에 토글할 수 있습니다.
+
+1. [Releases](https://github.com/parksence/nody-pulse/releases)에서 `nody-pulse.exe`를 받아 실행합니다. 설치 과정은 없습니다.
+2. 처음 실행하면 같은 폴더에 `nody-pulse.toml`이 생깁니다. Ollama 주소나 원격 에이전트 주소를 여기서 바꾸고 다시 실행합니다.
+3. `Win + Shift + L` 또는 트레이 아이콘으로 숨기고 다시 띄웁니다.
+
+서명하지 않은 실행 파일이라 SmartScreen 경고가 뜰 수 있습니다.
 
 ### macOS
+
 ```bash
 ./macos/build-macos.sh
 open dist/NodyPulse.app
 ```
 
-### 원격 에이전트 (선택, Mac mini ↔ Windows 연동)
+Releases의 `NodyPulse-macOS.zip`은 Apple 공증을 받지 않아 Gatekeeper가 막을 수 있습니다. 직접 빌드하는 방법을 권합니다.
+
+### 원격 에이전트 (선택)
+
+다른 장비의 상태를 Windows 위젯에서 함께 보고 모델을 바꿀 때 씁니다.
+
 ```bash
 cargo build --release -p nody-pulse-agent
-NODY_PULSE_BIND=0.0.0.0:19434 ./target/release/nody-pulse-agent
+NODY_PULSE_BIND=<Tailscale IP>:19434 ./target/release/nody-pulse-agent
 ```
 
-## 프로젝트 구조
-- `crates/core`: 공통 설정(`nody-pulse.toml`), Ollama/LM Studio Keep-Alive 클라이언트, 지수 백오프
-- `crates/win-widget`: Windows 11 네이티브 Direct2D/NVML/트레이 위젯 (`nody-pulse.exe`)
-- `crates/agent`: 원격 노드 상태·모델 교체용 초경량 Rust HTTP 데몬 (`nody-pulse-agent`)
-- `macos`: macOS 네이티브 메뉴바·플로팅 유리 위젯 (`NodyPulse.app`)
+기본값은 `127.0.0.1:19434`라 밖에서 접속할 수 없습니다. **에이전트에는 인증이 없으므로** `0.0.0.0` 대신 Tailscale 같은 사설망 주소에만 여세요.
+에이전트의 CPU 값은 1분 load average를 코어 수로 나눈 근삿값이고, macOS에서만 메모리를 읽습니다.
+
+## 구조
+
+- `crates/core`: 설정, Ollama·LM Studio 클라이언트, 백오프
+- `crates/win-widget`: Windows 위젯 (`nody-pulse.exe`)
+- `crates/agent`: 원격 노드용 HTTP 에이전트 (`nody-pulse-agent`)
+- `macos`: macOS 메뉴바·플로팅 위젯 (`NodyPulse.app`)
+- `scripts`: 가짜 Ollama와 Windows 스모크 테스트. CI가 실제 창을 띄워 클릭하고 캡처합니다.
+
+## 알려진 제한
+
+- Windows 위젯은 DPI 배율을 직접 처리하지 않아 125% 이상 배율에서 글자가 조금 흐릴 수 있습니다.
+
+## 라이선스
+
+MIT
