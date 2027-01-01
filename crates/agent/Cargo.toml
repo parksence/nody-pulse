@@ -1,0 +1,13 @@
+[package]
+name = "nody-pulse-agent"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nody-pulse-agent"
+path = "src/main.rs"
+
+[dependencies]
+nody-pulse-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
