@@ -86,19 +86,19 @@ def size():
     return r - l, b - t
 
 
-def click(x, y):
+def click(x, y, pause=0.25):
     user32.PostMessageW(hwnd, WM_LBUTTONDOWN, 1, (int(y) << 16) | int(x))
-    time.sleep(0.25)
+    time.sleep(pause)
 
 
 def command(cmd, h=None):
     user32.PostMessageW(h or hwnd, WM_COMMAND, cmd, 0)
 
 
-def wheel_down(n):
+def wheel_down(n, pause=0.3):
     for _ in range(n):
         user32.PostMessageW(hwnd, WM_MOUSEWHEEL, (0x10000 - 120) << 16, 0)
-    time.sleep(0.3)
+    time.sleep(pause)
 
 
 def shot(name, h=None):
@@ -170,11 +170,13 @@ wait("실패하는 모델 요청", lambda: ["load", "broken:70b"] in ollama.call
 shot("4-load-failed")
 
 # --- 로드가 6초 걸리는 동안에도 다른 일이 멈추지 않는지: 설정 파일을 고쳐 배율을 바꾼다 ---
+# 화면을 다시 그릴 틈 없이 입력이 몰려도 스크롤한 뒤의 목록에서 골라야 한다.
 time.sleep(1)
-open_menu()
-wheel_down(20)
-click(*row(4))
-wait("오래 걸리는 모델 요청", lambda: ["load", "slow:8b"] in ollama.calls)
+target = row(4)
+click(100, 164, pause=0)
+wheel_down(20, pause=0)
+click(*target)
+wait("연달아 입력해도 스크롤한 모델 요청", lambda: ["load", "slow:8b"] in ollama.calls)
 edit_config(ui_scale=1.5)
 wait("로드 중 설정 반영(배율 1.5)", lambda: size() == (W * 1.5, H * 1.5), timeout=4)
 r = rect()
