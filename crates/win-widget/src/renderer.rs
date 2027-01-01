@@ -19,6 +19,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -107,6 +108,8 @@ struct Palette {
     text: u32,
     sub: u32,
     dim: u32,
+    track: u32,
+    thumb: u32,
     fill: u32,
     fill_hover: u32,
     accent: u32,
@@ -125,6 +128,8 @@ const LIGHT: Palette = Palette {
     text: 0x191F28,
     sub: 0x4E5866,
     dim: 0x616B79,
+    track: 0xE3E7ED,
+    thumb: 0xFFFFFF,
     fill: 0xECEFF3,
     fill_hover: 0xE0E4EA,
     accent: 0x1F6FF2,
@@ -143,6 +148,8 @@ const DARK: Palette = Palette {
     text: 0xF3F5F8,
     sub: 0xAEB6C2,
     dim: 0x8C95A3,
+    track: 0x202329,
+    thumb: 0x3A3F49,
     fill: 0x2E323A,
     fill_hover: 0x3A3F49,
     accent: 0x2A6DE0,
@@ -174,6 +181,8 @@ struct Fonts {
     body: IDWriteTextFormat,
     strong: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    /// 두 줄까지 이어지는 안내 문구
+    notice: IDWriteTextFormat,
     icon: IDWriteTextFormat,
 }
 
@@ -190,6 +199,11 @@ impl Fonts {
             body: make_format(&dw, ui, 12.5, normal)?,
             strong: make_format(&dw, ui, 12.5, semi)?,
             small: make_format(&dw, ui, 11.5, normal)?,
+            notice: {
+                let fmt = make_format(&dw, ui, 11.5, normal)?;
+                unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)? };
+                fmt
+            },
             icon: make_format(&dw, w!("Segoe MDL2 Assets"), 12.0, normal)?,
         })
     }
@@ -472,7 +486,7 @@ impl Ui<'_> {
 
     unsafe fn tabs(&mut self, y: f32, local: &str, remote: &NodeSnapshot) {
         let track = rect(PAD, y, self.w - PAD, y + TABS_H - GAP);
-        self.round(track, 11.0, self.p.fill);
+        self.round(track, 11.0, self.p.track);
         let mid = self.w / 2.0;
         for (node, name, l, r) in [
             (ActiveNode::Local, local, track.left, mid),
@@ -481,7 +495,7 @@ impl Ui<'_> {
             let r = rect(l + 3.0, y + 3.0, r - 3.0, track.bottom - 3.0);
             let on = self.flags.active_node == node;
             if on {
-                self.round(r, 9.0, self.p.card);
+                self.round(r, 9.0, self.p.thumb);
             }
             self.text(&self.fonts.strong, name, rect(r.left + 16.0, r.top, r.right - 16.0, r.bottom), if on { self.p.text } else { self.p.sub }, CENTER);
             if node == ActiveNode::Remote {
@@ -513,7 +527,7 @@ impl Ui<'_> {
         let (l, r) = (PAD + 16.0, self.w - PAD - 16.0);
         self.text(&self.fonts.model, &model_title(snap), rect(l, y + 36.0, r, y + 62.0), self.p.text, LEFT);
         match node.notice() {
-            Some(notice) => self.text(&self.fonts.body, notice, rect(l, y + 65.0, r, y + 83.0), self.p.danger, LEFT),
+            Some(notice) => self.text(&self.fonts.notice, notice, rect(l, y + 62.0, r, y + 95.0), self.p.danger, LEFT),
             None => self.text(&self.fonts.body, &model_detail(snap), rect(l, y + 65.0, r, y + 83.0), self.p.sub, LEFT),
         }
 
@@ -731,7 +745,7 @@ mod tests {
         for (name, p) in [("light", &LIGHT), ("dark", &DARK)] {
             for (what, fg, bg) in [
                 ("text", p.text, p.card), ("sub", p.sub, p.card), ("dim", p.dim, p.card), ("dim on bg", p.dim, p.bg),
-                ("tab", p.sub, p.fill), ("danger", p.danger, p.card), ("accent", p.accent_text, p.accent_soft),
+                ("tab", p.sub, p.track), ("selected tab", p.text, p.thumb), ("danger", p.danger, p.card), ("accent", p.accent_text, p.accent_soft),
                 ("button", 0xFFFFFF, p.accent), ("wait", p.text, p.fill),
             ] {
                 let r = ratio(fg, bg);

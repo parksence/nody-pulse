@@ -9,6 +9,8 @@ enum Palette {
     static let dim = dynamic(0x616B79, 0x8C95A3)
     static let fill = dynamic(0xECEFF3, 0x2E323A)
     static let fillHover = dynamic(0xE0E4EA, 0x3A3F49)
+    static let track = dynamic(0xE3E7ED, 0x202329)
+    static let thumb = dynamic(0xFFFFFF, 0x3A3F49)
     static let accent = dynamic(0x1F6FF2, 0x2A6DE0)
     static let accentHover = dynamic(0x185CCB, 0x3B7DEC)
     static let accentSoft = dynamic(0xE6F0FF, 0x1B2C4A)
@@ -129,7 +131,7 @@ struct WidgetView: View {
             tab(.remote, remote.name, online: remote.online)
         }
         .padding(3).frame(height: 36)
-        .background(Palette.fill, in: RoundedRectangle(cornerRadius: 11))
+        .background(Palette.track, in: RoundedRectangle(cornerRadius: 11))
     }
 
     private func tab(_ kind: NodeKind, _ name: String, online: Bool?) -> some View {
@@ -145,7 +147,7 @@ struct WidgetView: View {
             }
             .foregroundColor(on ? Palette.text : Palette.sub)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(on ? Palette.card : .clear, in: RoundedRectangle(cornerRadius: 9))
+            .background(on ? Palette.thumb : .clear, in: RoundedRectangle(cornerRadius: 9))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -188,11 +190,12 @@ struct WidgetView: View {
                 Text(title).font(.system(size: store.compact ? 14 : 18, weight: .semibold)).lineLimit(1)
             }
             if !store.compact {
-                Text(node.visibleNotice ?? detail)
-                    .font(.system(size: 12.5))
-                    .foregroundColor(node.visibleNotice == nil ? Palette.sub : Palette.danger)
-                    .lineLimit(1)
-                    .help(node.visibleNotice ?? "")
+                if let notice = node.visibleNotice {
+                    Text(notice).font(.system(size: 11.5)).foregroundColor(Palette.danger).lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(detail).font(.system(size: 12.5)).foregroundColor(Palette.sub).lineLimit(1)
+                }
                 buttons.padding(.top, 9)
             }
         }
