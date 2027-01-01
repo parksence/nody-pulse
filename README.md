@@ -3,6 +3,14 @@
 로컬 LLM이 켜져 있는지, PC 자원을 얼마나 쓰는지 바탕화면에서 바로 보는 작은 위젯입니다.
 WebView(Chromium) 없이 Windows와 macOS의 네이티브 API로만 그립니다.
 
+<p>
+  <img src="docs/windows.png" width="356" alt="Windows 상세 화면">
+  <img src="docs/windows-menu.png" width="356" alt="설치된 모델 변경 목록">
+</p>
+
+CI의 Windows 환경(GPU 없음)에서 잰 값은 실행 파일 813KB, 작업 집합 약 29MB, 띄워 둔 채 20초 동안 CPU 31ms입니다.
+제작 과정은 [블로그 글](https://blog.hjparkk.com/posts/nody-pulse-native-local-llm-monitor-widget/)에 정리했습니다.
+
 ## 기능
 
 | | Windows 10/11 | macOS |
@@ -35,7 +43,7 @@ WebView(Chromium) 없이 Windows와 macOS의 네이티브 API로만 그립니다
 open dist/NodyPulse.app
 ```
 
-Releases의 `NodyPulse-macOS.zip`은 Apple 공증을 받지 않아 Gatekeeper가 막을 수 있습니다. 직접 빌드하는 방법을 권합니다.
+Releases의 `NodyPulse-macOS.zip`은 Apple Silicon용이며 Apple 공증을 받지 않아 Gatekeeper가 막을 수 있습니다. 직접 빌드하는 방법을 권합니다.
 
 ### 원격 에이전트 (선택)
 
