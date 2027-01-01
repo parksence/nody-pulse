@@ -86,15 +86,18 @@ wait("숨기기", lambda: not user32.IsWindowVisible(hwnd))
 command(CMD_TOGGLE_VIS)
 wait("다시 보이기", lambda: user32.IsWindowVisible(hwnd))
 
-# 유휴 CPU: 10초 동안 프로세스가 쓴 CPU 시간을 잰다.
-def cpu_seconds():
+# 위젯을 띄워 둔 채 20초 동안 쓴 CPU 시간. 윈도우 계측 단위가 약 15.6ms라 그보다 작으면 0으로 나온다.
+def cpu_ms():
     t = [wintypes.FILETIME() for _ in range(4)]
-    ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(int(proc._handle)), *map(ctypes.byref, t))
-    return sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in t[2:]) / 1e7
+    handle = wintypes.HANDLE(int(proc._handle))
+    assert ctypes.windll.kernel32.GetProcessTimes(handle, *map(ctypes.byref, t)), "GetProcessTimes 실패"
+    return sum((f.dwHighDateTime << 32 | f.dwLowDateTime) for f in t[2:]) / 1e4
 
-before = cpu_seconds()
-time.sleep(10)
-print(f"10초간 CPU 시간: {(cpu_seconds() - before) * 1000:.0f} ms")
+
+before = cpu_ms()
+time.sleep(20)
+after = cpu_ms()
+print(f"20초간 CPU 시간: {after - before:.0f} ms (시작부터 누적 {after:.0f} ms)")
 
 user32.PostMessageW(hwnd, WM_COMMAND, CMD_QUIT, 0)
 proc.wait(10)

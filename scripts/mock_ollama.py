@@ -44,8 +44,15 @@ class Handler(BaseHTTPRequestHandler):
         self.reply({"done": True})
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # 클라이언트가 Keep-Alive 연결을 끊는 건 정상이라 기록하지 않는다.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
 def serve(port):
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return Server(("127.0.0.1", port), Handler)
 
 
 if __name__ == "__main__":

@@ -218,7 +218,7 @@ mod win_app {
             let _ = shared.cmd_tx.send(WorkerCommand::ForceRefresh);
             let worker_shared = Arc::clone(&shared);
             let hwnd_raw = hwnd.0 as isize;
-            std::thread::spawn(move || background_worker(worker_shared, cmd_rx, hwnd_raw));
+            let worker = std::thread::spawn(move || background_worker(worker_shared, cmd_rx, hwnd_raw));
 
             let _ = ShowWindow(hwnd, SW_SHOW);
 
@@ -228,10 +228,12 @@ mod win_app {
                 DispatchMessageW(&msg);
             }
 
+            // NVML을 정리할 수 있게 수집 스레드가 끝나기를 잠깐 기다린다. LLM 로드 중이면 그냥 나간다.
             let _ = shared.cmd_tx.send(WorkerCommand::Shutdown);
-            let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
-            let _ = WTSUnRegisterSessionNotification(hwnd);
-            remove_tray_icon(hwnd);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             Ok(())
         }
     }
@@ -830,6 +832,12 @@ mod win_app {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                // 창 핸들이 살아 있을 때 정리해야 유령 트레이 아이콘이 남지 않는다.
+                let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+                remove_tray_icon(hwnd);
+                // Direct2D 객체를 스레드 로컬 소멸자(프로세스 종료 단계)에 맡기면 비정상 종료한다.
+                drop(APP.with(|cell| cell.borrow_mut().take()));
                 PostQuitMessage(0);
                 LRESULT(0)
             }
