@@ -720,6 +720,10 @@ struct SettingsView: View {
         .frame(width: 680, height: 484)
         .background(Palette.bg)
         .onAppear { devices = Config.devices() }
+        .onChange(of: store.lang) { _ in
+            // 이미 띄운 안내와 오류는 예전 언어로 적혀 있다.
+            (copyStatus, codeError, updateStatus) = (nil, nil, nil)
+        }
     }
 
     private func navRow(_ p: SettingsPage) -> some View {
@@ -935,7 +939,9 @@ struct SettingsView: View {
                     }
                 }
             }
+            .padding(.bottom, 16)
         }
+        .padding(.bottom, -16)  // 넘치는 목록은 창 끝까지 이어져 보이게 한다.
     }
 
     private func copyCode() {

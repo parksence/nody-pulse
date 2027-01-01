@@ -191,7 +191,11 @@ impl Window {
 /// 언어, 화면 모드, 배율에 딸린 글꼴과 색을 다시 만든다.
 unsafe fn restyle() {
     let Some((hwnd, old, font, dark, title, edits)) = with(|d| {
-        d.lang = d.shared.lang();
+        let lang = d.shared.lang();
+        if d.lang != lang {
+            // 이미 띄운 안내와 오류는 예전 언어로 적혀 있다.
+            (d.lang, d.message, d.error) = (lang, None, None);
+        }
         d.dark = is_dark(&d.shared.config());
         if let Ok(fonts) = Fonts::new(d.lang) {
             d.fonts = fonts;

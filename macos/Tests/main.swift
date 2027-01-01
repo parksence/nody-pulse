@@ -221,7 +221,7 @@ func mockGets() async -> [String: Int] {
         await shot(SettingsView(store: store, page: page), "settings-\(name)-dark", dark: true)
     }
     await shot(SettingsView(store: store, showAddresses: true), "settings-addresses")
-    await shot(SettingsView(store: store, page: .devices, copyStatus: (true, store.copyConnectionCode().message)), "settings-devices-copied")
+    await shot(SettingsView(store: store, page: .devices, copyStatus: (true, store.lang.text.copiedLanShort)), "settings-devices-copied")
     await shot(store, "3-remote-dark", dark: true)
 
     store.sheet = .devices
